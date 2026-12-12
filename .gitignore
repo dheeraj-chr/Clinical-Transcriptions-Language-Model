@@ -1,8 +1,18 @@
+# Ignore model weights and checkpoints
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.h5
+models/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
 *$py.class
-
+.idea/
+clinicalenv/
 # C extensions
 *.so
 

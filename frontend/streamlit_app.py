@@ -1,5 +1,3 @@
-
-import io
 import time
 from datetime import datetime
 
@@ -21,14 +19,6 @@ st.set_page_config(
 
 API_URL = "http://127.0.0.1:8000"
 
-MODEL_NAMES = {
-    "BiLSTM + Word2Vec": "bilstm",
-    "Bio_ClinicalBERT": "bio_clinicalbert",
-    "BERT-base-cased": "bert_base_cased",
-}
-
-MODEL_OPTIONS = list(MODEL_NAMES.keys())
-
 
 # ============================================================
 # API HELPERS
@@ -37,14 +27,21 @@ MODEL_OPTIONS = list(MODEL_NAMES.keys())
 def check_api_health():
     """Check whether the FastAPI backend is running."""
     try:
-        response = requests.get(
-            f"{API_URL}/health",
-            timeout=5,
-        )
+        response = requests.get(f"{API_URL}/health", timeout=5)
         response.raise_for_status()
         return True, response.json()
     except requests.RequestException as exc:
         return False, str(exc)
+
+
+def fetch_models():
+    """Ask the backend which models it has loaded (best first)."""
+    try:
+        response = requests.get(f"{API_URL}/models", timeout=5)
+        response.raise_for_status()
+        return response.json()["models"]
+    except (requests.RequestException, KeyError, ValueError):
+        return []
 
 
 def predict_transcription(transcription, model_id):
@@ -52,10 +49,7 @@ def predict_transcription(transcription, model_id):
 
     response = requests.post(
         f"{API_URL}/predict",
-        json={
-            "transcription": transcription,
-            "model": model_id,
-        },
+        json={"transcription": transcription, "model": model_id},
         timeout=180,
     )
 
@@ -72,12 +66,7 @@ def run_prediction(transcription, selected_models):
         model_id = MODEL_NAMES[display_name]
 
         start_time = time.perf_counter()
-
-        result = predict_transcription(
-            transcription,
-            model_id,
-        )
-
+        result = predict_transcription(transcription, model_id)
         elapsed = time.perf_counter() - start_time
 
         results.append({
@@ -99,11 +88,38 @@ def run_prediction(transcription, selected_models):
 if "history" not in st.session_state:
     st.session_state.history = []
 
-if "last_results" not in st.session_state:
-    st.session_state.last_results = []
+if "last_results_single" not in st.session_state:
+    st.session_state.last_results_single = []
+
+if "last_results_compare" not in st.session_state:
+    st.session_state.last_results_compare = []
 
 if "transcription_text" not in st.session_state:
     st.session_state.transcription_text = ""
+
+
+# ============================================================
+# BACKEND STATUS + MODEL LIST (loaded dynamically from the API)
+# ============================================================
+
+api_ok, api_status = check_api_health()
+
+MODELS = fetch_models() if api_ok else []
+
+# display label -> model id, and display label -> metadata (best model first)
+MODEL_NAMES = {m["label"]: m["id"] for m in MODELS}
+MODEL_INFO = {m["label"]: m for m in MODELS}
+MODEL_OPTIONS = list(MODEL_NAMES.keys())
+
+
+def require_models():
+    """Stop the page with a clear message if no model is available."""
+    if not MODEL_OPTIONS:
+        st.error(
+            "No models are available. Start the FastAPI backend and make "
+            "sure the model files are in `backend/models/`."
+        )
+        st.stop()
 
 
 # ============================================================
@@ -118,10 +134,14 @@ st.sidebar.caption(
 
 st.sidebar.divider()
 
-api_ok, api_status = check_api_health()
-
 if api_ok:
     st.sidebar.success("FastAPI backend connected")
+
+    failed = api_status.get("failed_models", {})
+    if failed:
+        st.sidebar.warning(
+            "Some models failed to load: " + ", ".join(failed.keys())
+        )
 else:
     st.sidebar.error("FastAPI backend unavailable")
     st.sidebar.caption(str(api_status))
@@ -134,6 +154,7 @@ page = st.sidebar.radio(
         "Single Prediction",
         "Model Comparison",
         "Batch Inference",
+        "Model Performance",
         "Prediction History",
     ],
 )
@@ -142,8 +163,9 @@ st.sidebar.divider()
 
 st.sidebar.markdown("### Available models")
 
-for model_name in MODEL_OPTIONS:
-    st.sidebar.write(f"• {model_name}")
+for label in MODEL_OPTIONS:
+    f1 = MODEL_INFO[label]["test_macro_f1"]
+    st.sidebar.write(f"• {label} (F1 {f1:.2f})")
 
 st.sidebar.divider()
 
@@ -165,32 +187,32 @@ def display_prediction_results(results):
 
     st.markdown("### Prediction results")
 
-    columns = st.columns(len(results))
+    # At most 3 cards per row so long specialty names stay readable
+    for start in range(0, len(results), 3):
+        chunk = results[start:start + 3]
+        columns = st.columns(len(chunk))
 
-    for column, result in zip(columns, results):
-        with column:
-            st.metric(
-                label=result["model"],
-                value=result["predicted_specialty"],
-                delta=f'{result["confidence"]:.1%} model confidence',
-            )
+        for column, result in zip(columns, chunk):
+            with column:
+                st.metric(
+                    label=result["model"],
+                    value=result["predicted_specialty"],
+                    delta=f'{result["confidence"]:.1%} model confidence',
+                    delta_color="off",
+                )
 
-            st.caption(
-                f'Inference time: {result["latency_seconds"]:.3f}s'
-            )
+                st.caption(
+                    f'Inference time: {result["latency_seconds"]:.3f}s'
+                )
 
     st.divider()
 
     for result in results:
         st.markdown(f"#### {result['model']}")
 
-        chart_data = pd.DataFrame(
-            result["top_predictions"]
-        )
+        chart_data = pd.DataFrame(result["top_predictions"])
 
-        chart_data["confidence_percent"] = (
-            chart_data["confidence"] * 100
-        )
+        chart_data["confidence_percent"] = chart_data["confidence"] * 100
 
         chart_data = chart_data.sort_values(
             "confidence_percent",
@@ -198,9 +220,7 @@ def display_prediction_results(results):
         )
 
         st.bar_chart(
-            chart_data.set_index("specialty")[
-                "confidence_percent"
-            ],
+            chart_data.set_index("specialty")["confidence_percent"],
             horizontal=True,
         )
 
@@ -213,9 +233,7 @@ def display_prediction_results(results):
 def add_to_history(transcription, results):
     """Save each model's prediction to session history."""
 
-    timestamp = datetime.now().strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     for result in results:
         st.session_state.history.append({
@@ -236,7 +254,6 @@ def make_history_dataframe():
 # PAGE 1: SINGLE PREDICTION
 # ============================================================
 
-
 if page == "Single Prediction":
 
     st.title("Clinical Transcription Editor")
@@ -246,10 +263,12 @@ if page == "Single Prediction":
         "it using one of the trained models."
     )
 
+    require_models()
+
     # Clear button BEFORE the text area
     if st.button("Clear transcription"):
         st.session_state.transcription_text = ""
-        st.session_state.last_results = []
+        st.session_state.last_results_single = []
         st.rerun()
 
     transcription = st.text_area(
@@ -263,12 +282,7 @@ if page == "Single Prediction":
         ),
     )
 
-
-    word_count = len(transcription.split())
-
-    st.caption(
-        f"Word count: {word_count}"
-    )
+    st.caption(f"Word count: {len(transcription.split())}")
 
     col1, col2 = st.columns([1, 1])
 
@@ -292,8 +306,6 @@ if page == "Single Prediction":
         use_container_width=True,
     )
 
-
-
     if run_button:
 
         if not transcription.strip():
@@ -307,32 +319,22 @@ if page == "Single Prediction":
 
         else:
             selected_models = (
-                MODEL_OPTIONS
-                if compare_instead
-                else [selected_model]
+                MODEL_OPTIONS if compare_instead else [selected_model]
             )
 
             try:
                 with st.spinner("Running model inference..."):
-                    results = run_prediction(
-                        transcription,
-                        selected_models,
-                    )
+                    results = run_prediction(transcription, selected_models)
 
-                st.session_state.last_results = results
+                st.session_state.last_results_single = results
 
-                add_to_history(
-                    transcription,
-                    results,
-                )
+                add_to_history(transcription, results)
 
             except requests.RequestException as exc:
                 st.error(f"Prediction request failed: {exc}")
 
-    if st.session_state.last_results:
-        display_prediction_results(
-            st.session_state.last_results
-        )
+    if st.session_state.last_results_single:
+        display_prediction_results(st.session_state.last_results_single)
 
 
 # ============================================================
@@ -344,13 +346,15 @@ elif page == "Model Comparison":
     st.title("Model Comparison")
 
     st.write(
-        "Run the same clinical transcription through all three "
-        "models and compare their predicted specialties."
+        "Run the same clinical transcription through several models "
+        "and compare their predicted specialties."
     )
+
+    require_models()
 
     if st.button("Clear transcription"):
         st.session_state.comparison_text = ""
-        st.session_state.last_results = []
+        st.session_state.last_results_compare = []
         st.rerun()
 
     comparison_text = st.text_area(
@@ -360,8 +364,14 @@ elif page == "Model Comparison":
         key="comparison_text",
     )
 
+    compare_models = st.multiselect(
+        "Models to compare",
+        MODEL_OPTIONS,
+        default=MODEL_OPTIONS,
+    )
+
     if st.button(
-        "Compare all models",
+        "Compare models",
         type="primary",
         use_container_width=True,
     ):
@@ -369,30 +379,27 @@ elif page == "Model Comparison":
         if not comparison_text.strip():
             st.warning("Please enter a transcription.")
 
+        elif not compare_models:
+            st.warning("Select at least one model.")
+
         elif not api_ok:
             st.error("FastAPI backend is unavailable.")
 
         else:
             try:
-                with st.spinner("Comparing all models..."):
-                    results = run_prediction(
-                        comparison_text,
-                        MODEL_OPTIONS,
-                    )
+                with st.spinner("Comparing models..."):
+                    results = run_prediction(comparison_text, compare_models)
 
-                st.session_state.last_results = results
+                st.session_state.last_results_compare = results
 
-                add_to_history(
-                    comparison_text,
-                    results,
-                )
+                add_to_history(comparison_text, results)
 
                 st.success("Comparison completed.")
 
             except requests.RequestException as exc:
                 st.error(f"Comparison failed: {exc}")
 
-    results = st.session_state.last_results
+    results = st.session_state.last_results_compare
 
     if results:
 
@@ -416,15 +423,10 @@ elif page == "Model Comparison":
             hide_index=True,
         )
 
-        predictions = [
-            r["predicted_specialty"]
-            for r in results
-        ]
+        predictions = [r["predicted_specialty"] for r in results]
 
         if len(set(predictions)) == 1:
-            st.success(
-                "All selected models predicted the same specialty."
-            )
+            st.success("All selected models predicted the same specialty.")
         else:
             st.warning(
                 "The models disagree. This example may be useful "
@@ -446,6 +448,8 @@ elif page == "Batch Inference":
         "a downloadable results file."
     )
 
+    require_models()
+
     uploaded_file = st.file_uploader(
         "Upload transcription CSV",
         type=["csv"],
@@ -454,7 +458,7 @@ elif page == "Batch Inference":
     batch_models = st.multiselect(
         "Models to run",
         MODEL_OPTIONS,
-        default=["Bio_ClinicalBERT"],
+        default=MODEL_OPTIONS[:1],  # best model by default
     )
 
     if uploaded_file is not None:
@@ -464,33 +468,23 @@ elif page == "Batch Inference":
 
             st.markdown("### Uploaded data")
 
-            st.dataframe(
-                batch_df.head(10),
-                use_container_width=True,
-            )
+            st.dataframe(batch_df.head(10), use_container_width=True)
 
             if "transcription" not in batch_df.columns:
                 st.error(
-                    "Your CSV must contain a column named "
-                    "`transcription`."
+                    "Your CSV must contain a column named `transcription`."
                 )
 
             else:
-                valid_rows = batch_df[
-                    batch_df["transcription"].notna()
-                ].copy()
+                valid_rows = batch_df[batch_df["transcription"].notna()].copy()
 
                 valid_rows["transcription"] = (
                     valid_rows["transcription"].astype(str).str.strip()
                 )
 
-                valid_rows = valid_rows[
-                    valid_rows["transcription"] != ""
-                ]
+                valid_rows = valid_rows[valid_rows["transcription"] != ""]
 
-                st.info(
-                    f"{len(valid_rows)} valid transcriptions found."
-                )
+                st.info(f"{len(valid_rows)} valid transcriptions found.")
 
                 if st.button(
                     "Run batch inference",
@@ -523,15 +517,8 @@ elif page == "Batch Inference":
 
                                 try:
                                     start = time.perf_counter()
-
-                                    result = predict_transcription(
-                                        text,
-                                        model_id,
-                                    )
-
-                                    elapsed = (
-                                        time.perf_counter() - start
-                                    )
+                                    result = predict_transcription(text, model_id)
+                                    elapsed = time.perf_counter() - start
 
                                     output_rows.append({
                                         "row_id": row_index,
@@ -539,14 +526,11 @@ elif page == "Batch Inference":
                                         "model": model_name,
                                         "predicted_specialty":
                                             result["predicted_specialty"],
-                                        "confidence":
-                                            result["confidence"],
+                                        "confidence": result["confidence"],
                                         "top_predictions": str(
                                             result["top_predictions"]
                                         ),
-                                        "latency_seconds": round(
-                                            elapsed, 3
-                                        ),
+                                        "latency_seconds": round(elapsed, 3),
                                         "error": None,
                                     })
 
@@ -564,18 +548,16 @@ elif page == "Batch Inference":
 
                                 completed += 1
 
-                                progress.progress(
-                                    completed / total
-                                )
+                                progress.progress(completed / total)
 
                                 status.write(
                                     f"Processed {completed} of {total} "
                                     "predictions..."
                                 )
 
-                        output_df = pd.DataFrame(output_rows)
-
-                        st.session_state.batch_results = output_df
+                        st.session_state.batch_results = pd.DataFrame(
+                            output_rows
+                        )
 
                         st.success("Batch inference completed.")
 
@@ -594,51 +576,84 @@ elif page == "Batch Inference":
             hide_index=True,
         )
 
-        csv_bytes = output_df.to_csv(
-            index=False
-        ).encode("utf-8")
-
         st.download_button(
             "Download prediction results",
-            data=csv_bytes,
+            data=output_df.to_csv(index=False).encode("utf-8"),
             file_name="clinical_specialty_predictions.csv",
             mime="text/csv",
             use_container_width=True,
         )
 
-        successful = output_df[
-            output_df["error"].isna()
-        ]
+        successful = output_df[output_df["error"].isna()]
 
         col1, col2, col3 = st.columns(3)
 
-        col1.metric(
-            "Total predictions",
-            len(output_df),
-        )
-
-        col2.metric(
-            "Successful",
-            len(successful),
-        )
-
-        col3.metric(
-            "Failed",
-            output_df["error"].notna().sum(),
-        )
+        col1.metric("Total predictions", len(output_df))
+        col2.metric("Successful", len(successful))
+        col3.metric("Failed", output_df["error"].notna().sum())
 
 
 # ============================================================
-# PAGE 4: PREDICTION HISTORY
+# PAGE 4: MODEL PERFORMANCE
+# ============================================================
+
+elif page == "Model Performance":
+
+    st.title("Model Performance")
+
+    st.write(
+        "Results on the held-out, stratified test split from the "
+        "training notebook (checkpoints reloaded and re-evaluated)."
+    )
+
+    require_models()
+
+    perf_df = pd.DataFrame([
+        {
+            "Model": m["label"],
+            "Type": (
+                "Transformer" if m["kind"] == "transformer" else "BiLSTM"
+            ),
+            "Test accuracy": m["test_accuracy"],
+            "Test macro-F1": m["test_macro_f1"],
+        }
+        for m in MODELS
+    ])
+
+    st.dataframe(
+        perf_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Test accuracy": st.column_config.ProgressColumn(
+                "Test accuracy", min_value=0.0, max_value=1.0, format="%.3f"
+            ),
+            "Test macro-F1": st.column_config.ProgressColumn(
+                "Test macro-F1", min_value=0.0, max_value=1.0, format="%.3f"
+            ),
+        },
+    )
+
+    st.bar_chart(
+        perf_df.set_index("Model")[["Test accuracy", "Test macro-F1"]],
+        horizontal=True,
+    )
+
+    st.caption(
+        "Macro-F1 weights every specialty equally, so it is lower than "
+        "accuracy when small classes are harder to predict."
+    )
+
+
+# ============================================================
+# PAGE 5: PREDICTION HISTORY
 # ============================================================
 
 elif page == "Prediction History":
 
     st.title("Prediction History")
 
-    st.write(
-        "Review predictions made during this Streamlit session."
-    )
+    st.write("Review predictions made during this Streamlit session.")
 
     history_df = make_history_dataframe()
 
@@ -653,47 +668,27 @@ elif page == "Prediction History":
 
         col1, col2, col3 = st.columns(3)
 
-        col1.metric(
-            "Total predictions",
-            len(history_df),
-        )
-
-        col2.metric(
-            "Unique transcriptions",
-            history_df["transcription"].nunique(),
-        )
-
-        col3.metric(
-            "Models used",
-            history_df["model"].nunique(),
-        )
+        col1.metric("Total predictions", len(history_df))
+        col2.metric("Unique transcriptions", history_df["transcription"].nunique())
+        col3.metric("Models used", history_df["model"].nunique())
 
         st.markdown("### Prediction records")
 
         st.dataframe(
-            history_df.sort_values(
-                "timestamp",
-                ascending=False,
-            ),
+            history_df.sort_values("timestamp", ascending=False),
             use_container_width=True,
             hide_index=True,
         )
 
-        csv_data = history_df.to_csv(
-            index=False
-        ).encode("utf-8")
-
         st.download_button(
             "Export history as CSV",
-            data=csv_data,
+            data=history_df.to_csv(index=False).encode("utf-8"),
             file_name="prediction_history.csv",
             mime="text/csv",
         )
 
-        if st.button(
-            "Clear prediction history",
-            type="secondary",
-        ):
+        if st.button("Clear prediction history", type="secondary"):
             st.session_state.history = []
-            st.session_state.last_results = []
+            st.session_state.last_results_single = []
+            st.session_state.last_results_compare = []
             st.rerun()

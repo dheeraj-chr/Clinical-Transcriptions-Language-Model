@@ -1,12 +1,22 @@
+import logging
 from contextlib import asynccontextmanager
+
+import nltk
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.predictor import MedicalSpecialtyPredictor
+from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor
 
-# src/nlp/setup.py (or src/preprocessing.py)
-import nltk
+logger = logging.getLogger("uvicorn.error")
+
+# Loaded once at startup: model_id -> MedicalSpecialtyPredictor
+predictors = {}
+failed_models = {}
+
+# Old ids still accepted by clients
+MODEL_ALIASES = {"bilstm": "bilstm_baseline"}
+
 
 def ensure_nltk_resources() -> None:
     for resource in ["punkt", "punkt_tab"]:
@@ -15,37 +25,44 @@ def ensure_nltk_resources() -> None:
         except LookupError:
             nltk.download(resource, quiet=True)
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
-    # Download NLTK resources
     ensure_nltk_resources()
 
-    # Load models
-    print("Loading models...")
+    logger.info("Loading models...")
 
-    predictors["bio_clinicalbert"] = (
-        MedicalSpecialtyPredictor("bio_clinicalbert")
-    )
+    for model_id, spec in MODEL_REGISTRY.items():
 
-    predictors["bilstm"] = (
-        MedicalSpecialtyPredictor("bilstm")
-    )
+        if not spec["enabled"]:
+            continue
 
-    print("Available models:", list(predictors.keys()))
+        try:
+            predictors[model_id] = MedicalSpecialtyPredictor(model_id)
+            logger.info("Loaded %s", model_id)
+
+        except Exception as exc:
+            # One missing/broken file should not take the whole API down.
+            failed_models[model_id] = str(exc)
+            logger.error("Could not load %s: %s", model_id, exc)
+
+    logger.info("Available models: %s", list(predictors.keys()))
 
     yield
 
-    # Cleanup
     predictors.clear()
+    failed_models.clear()
+
+
 app = FastAPI(
     title="Medical Specialty Classification API",
     description=(
         "Classifies clinical transcriptions into "
         "medical specialties using NLP models."
     ),
-    version="1.0.0",
-    lifespan=lifespan
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -56,51 +73,52 @@ app.add_middleware(
 )
 
 
-# Load models once during application startup
-predictors = {}
-
-
-# @app.on_event("startup")
-# def load_models():
-#
-#     predictors["bio_clinicalbert"] = (
-#         MedicalSpecialtyPredictor("bio_clinicalbert")
-#     )
-#
-#     predictors["bilstm"] = (
-#         MedicalSpecialtyPredictor("bilstm")
-#     )
-
-
 class PredictionRequest(BaseModel):
 
     transcription: str = Field(
         ...,
         min_length=1,
-        description="Clinical transcription to classify"
+        description="Clinical transcription to classify",
     )
 
     model: str = Field(
         default="bio_clinicalbert",
-        description="Model used for prediction"
+        description="Model id (see GET /models)",
     )
 
 
 @app.get("/")
 def read_root():
-
     return {
         "message": "Medical Specialty Classification API",
-        "available_models": list(predictors.keys())
+        "available_models": list(predictors.keys()),
     }
 
 
 @app.get("/health")
 def health_check():
-
     return {
-        "status": "healthy",
-        "loaded_models": list(predictors.keys())
+        "status": "healthy" if predictors else "degraded",
+        "loaded_models": list(predictors.keys()),
+        "failed_models": failed_models,
+    }
+
+
+@app.get("/models")
+def list_models():
+    """Loaded models with display names and held-out test metrics."""
+    return {
+        "models": [
+            {
+                "id": model_id,
+                "label": MODEL_REGISTRY[model_id]["label"],
+                "kind": MODEL_REGISTRY[model_id]["kind"],
+                "test_accuracy": MODEL_REGISTRY[model_id]["test_accuracy"],
+                "test_macro_f1": MODEL_REGISTRY[model_id]["test_macro_f1"],
+            }
+            for model_id in MODEL_REGISTRY
+            if model_id in predictors
+        ]
     }
 
 
@@ -108,49 +126,25 @@ def health_check():
 def predict(request: PredictionRequest):
 
     model_name = request.model.lower()
+    model_name = MODEL_ALIASES.get(model_name, model_name)
 
     if model_name not in predictors:
         raise HTTPException(
             status_code=400,
-            detail="Unsupported model. Choose bio_clinicalbert or bilstm."
+            detail=(
+                f"Unsupported model '{request.model}'. "
+                f"Choose one of: {', '.join(predictors)}"
+            ),
         )
 
     try:
+        result = predictors[model_name].predict(request.transcription)
 
-        result = predictors[model_name].predict(
-            request.transcription
-        )
-
-        return {
-            "model": model_name,
-            **result
-        }
+        return {"model": model_name, **result}
 
     except ValueError as error:
-
-        raise HTTPException(
-            status_code=400,
-            detail=str(error)
-        )
+        raise HTTPException(status_code=400, detail=str(error))
 
     except Exception:
-
-        raise HTTPException(
-            status_code=500,
-            detail="Prediction failed."
-        )
-
-#use below code for debugging:-
-# import traceback
-#
-# @app.post("/predict")
-# def predict(request: PredictionRequest):
-#     try:
-#         model_name = request.model.lower()
-#         result = predictors[model_name].predict(request.transcription)
-#     except Exception as exc:
-#         traceback.print_exc()
-#         raise HTTPException(
-#             status_code=500,
-#             detail=str(exc)
-#         )
+        logger.exception("Prediction failed for model %s", model_name)
+        raise HTTPException(status_code=500, detail="Prediction failed.")

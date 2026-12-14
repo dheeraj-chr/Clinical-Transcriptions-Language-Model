@@ -1,3 +1,10 @@
+"""Streamlit frontend for the clinical specialty classifier.
+
+Talks to the FastAPI backend (start it first with `uvicorn app.main:app`), then run:
+
+    streamlit run frontend/streamlit_app.py
+"""
+
 import time
 from datetime import datetime
 
@@ -25,7 +32,11 @@ API_URL = "http://127.0.0.1:8000"
 # ============================================================
 
 def check_api_health():
-    """Check whether the FastAPI backend is running."""
+    """Check whether the FastAPI backend is running.
+
+    Returns:
+        (True, /health JSON) if the backend answered, otherwise (False, error message).
+    """
     try:
         response = requests.get(f"{API_URL}/health", timeout=5)
         response.raise_for_status()
@@ -45,7 +56,14 @@ def fetch_models():
 
 
 def predict_transcription(transcription, model_id):
-    """Send one transcription to the FastAPI prediction endpoint."""
+    """Send one transcription to the FastAPI prediction endpoint.
+
+    Returns:
+        the /predict JSON response.
+
+    Raises:
+        requests.RequestException: the request failed or returned an error status.
+    """
 
     response = requests.post(
         f"{API_URL}/predict",
@@ -58,7 +76,15 @@ def predict_transcription(transcription, model_id):
 
 
 def run_prediction(transcription, selected_models):
-    """Run one transcription through one or more models."""
+    """Run one transcription through one or more models.
+
+    Args:
+        transcription: text to classify.
+        selected_models: display labels of the models to use.
+
+    Returns:
+        one dict per model with the prediction, top predictions and latency.
+    """
 
     results = []
 
@@ -112,12 +138,19 @@ MODEL_INFO = {m["label"]: m for m in MODELS}
 MODEL_OPTIONS = list(MODEL_NAMES.keys())
 
 
+def format_metric(mean, std=None):
+    """Format a test metric as "0.857 ± 0.012" ("n/a" if the metric is not recorded)."""
+    if mean is None:
+        return "n/a"
+    return f"{mean:.3f}" if std is None else f"{mean:.3f} ± {std:.3f}"
+
+
 def require_models():
     """Stop the page with a clear message if no model is available."""
     if not MODEL_OPTIONS:
         st.error(
             "No models are available. Start the FastAPI backend and make "
-            "sure the model files are in `backend/models/`."
+            "sure the model files are in `models/` at the repo root."
         )
         st.stop()
 
@@ -164,8 +197,8 @@ st.sidebar.divider()
 st.sidebar.markdown("### Available models")
 
 for label in MODEL_OPTIONS:
-    f1 = MODEL_INFO[label]["test_macro_f1"]
-    st.sidebar.write(f"• {label} (F1 {f1:.2f})")
+    f1 = MODEL_INFO[label].get("test_macro_f1")
+    st.sidebar.write(f"• {label} (F1 {format_metric(f1)})")
 
 st.sidebar.divider()
 
@@ -247,6 +280,7 @@ def add_to_history(transcription, results):
 
 
 def make_history_dataframe():
+    """Session prediction history as a DataFrame (empty if nothing was predicted)."""
     return pd.DataFrame(st.session_state.history)
 
 
@@ -603,7 +637,7 @@ elif page == "Model Performance":
 
     st.write(
         "Results on the held-out, stratified test split from the "
-        "training notebook (checkpoints reloaded and re-evaluated)."
+        "training notebook: mean ± std over 3 training seeds."
     )
 
     require_models()
@@ -614,8 +648,15 @@ elif page == "Model Performance":
             "Type": (
                 "Transformer" if m["kind"] == "transformer" else "BiLSTM"
             ),
+            "Truncation": f'{m.get("truncation")}-{m.get("max_seq_len")}',
             "Test accuracy": m["test_accuracy"],
             "Test macro-F1": m["test_macro_f1"],
+            "Accuracy (mean ± std)": format_metric(
+                m["test_accuracy"], m.get("test_accuracy_std")
+            ),
+            "Macro-F1 (mean ± std)": format_metric(
+                m["test_macro_f1"], m.get("test_macro_f1_std")
+            ),
         }
         for m in MODELS
     ])
@@ -634,10 +675,17 @@ elif page == "Model Performance":
         },
     )
 
-    st.bar_chart(
-        perf_df.set_index("Model")[["Test accuracy", "Test macro-F1"]],
-        horizontal=True,
+    chart_df = (
+        perf_df.set_index("Model")[["Test accuracy", "Test macro-F1"]]
+        .astype(float)
+        .dropna()
     )
+
+    # Metrics are filled in from the final training run; skip the chart until then.
+    if chart_df.empty:
+        st.info("Test metrics have not been recorded for the loaded models yet.")
+    else:
+        st.bar_chart(chart_df, horizontal=True)
 
     st.caption(
         "Macro-F1 weights every specialty equally, so it is lower than "

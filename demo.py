@@ -1,9 +1,9 @@
-"""Command-line demo: run the saved models on clinical notes (same idea as Section 7).
+"""Command-line demo: run the saved models on clinical notes (same idea as notebook Section 7).
 
-Run from the backend/ folder:
+Run from the repo root:
 
     python demo.py                              # all enabled models on the 10 sample notes
-    python demo.py --models bio_clinicalbert bilstm_baseline
+    python demo.py --models bio_clinicalbert baseline_bilstm
     python demo.py --no-headers                 # strip 'SUBJECTIVE:'-style headers first
     python demo.py --text "Patient has chest pain radiating to the left arm."
     python demo.py --file note.txt --models bio_clinicalbert
@@ -12,21 +12,16 @@ Run from the backend/ folder:
 import argparse
 import sys
 
-import nltk
-
-from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor
+from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor, ensure_nltk_resources
 from app.sample_notes import IN_SCOPE, OUT_OF_SCOPE_LABELS, SAMPLES, strip_headers
 
 
-def ensure_nltk_resources():
-    for resource in ["punkt", "punkt_tab"]:
-        try:
-            nltk.data.find(f"tokenizers/{resource}")
-        except LookupError:
-            nltk.download(resource, quiet=True)
-
-
 def load_models(model_ids):
+    """Load each requested model, skipping (and reporting) any that fail.
+
+    Returns:
+        dict of model id -> MedicalSpecialtyPredictor for the models that loaded.
+    """
     loaded = {}
 
     for model_id in model_ids:
@@ -41,6 +36,7 @@ def load_models(model_ids):
 
 
 def run_single_text(text, loaded):
+    """Print every loaded model's top 3 predictions for one text."""
     print(f"Text: {text[:120]}{'...' if len(text) > 120 else ''}\n")
 
     for model_id, predictor in loaded.items():
@@ -54,6 +50,12 @@ def run_single_text(text, loaded):
 
 
 def run_samples(loaded, remove_headers):
+    """Classify the synthetic sample notes with every loaded model and print per-model accuracy.
+
+    Args:
+        loaded: dict of model id -> MedicalSpecialtyPredictor.
+        remove_headers: strip ALL-CAPS section headers before predicting.
+    """
     summary = []
 
     for model_id, predictor in loaded.items():
@@ -98,6 +100,7 @@ def run_samples(loaded, remove_headers):
 
 
 def main():
+    """Parse the command line, load the models and run the demo."""
     enabled = [mid for mid, spec in MODEL_REGISTRY.items() if spec["enabled"]]
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
@@ -114,7 +117,7 @@ def main():
     loaded = load_models(args.models)
 
     if not loaded:
-        sys.exit("No models could be loaded. Check backend/models/.")
+        sys.exit("No models could be loaded. Check models/ and models/deployment_manifest.json.")
 
     text = args.text
     if args.file:

@@ -1,5 +1,23 @@
+"""Model registry, input encoding and inference for the deployed specialty classifiers.
+
+The training notebook saves four models plus `deployment_manifest.json` into one folder,
+which this app reads from `models/` at the repo root:
+
+    models/
+    ├── deployment_manifest.json      # per model: path, truncation strategy, max length
+    ├── baseline_bilstm.pt            # torch.save() checkpoint
+    ├── attention_bilstm.pt           # torch.save() checkpoint
+    ├── bio_clinicalbert_<strategy>/  # save_pretrained() folder
+    └── bert-base-cased_<strategy>/   # save_pretrained() folder
+
+Encoding mirrors the notebook (`encode_for_bilstm`, `encode_for_bert`) exactly, so the
+app sees the same inputs the models were trained and evaluated on.
+"""
+
+import json
 import os
 
+import nltk
 import torch
 import torch.nn as nn
 from nltk.tokenize import word_tokenize
@@ -13,12 +31,20 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_DIR = os.path.join(BASE_DIR, "models")
+MANIFEST_FILE = "deployment_manifest.json"
 
 DEVICE = torch.device(
     "cuda" if torch.cuda.is_available()
     else "mps" if torch.backends.mps.is_available()
     else "cpu"
 )
+
+TRUNCATION_STRATEGIES = ("head", "head_tail")
+
+# BERT inputs are capped at 512 word pieces; head_tail keeps the first 128 and last 384.
+BERT_MAX_LEN = 512
+BERT_HEAD_TOKENS = 128
+BERT_TAIL_TOKENS = BERT_MAX_LEN - BERT_HEAD_TOKENS
 
 # Only used if a saved transformer has generic LABEL_0 ... names.
 # Must match label_names_13 from the training notebook exactly.
@@ -41,156 +67,248 @@ FALLBACK_CLASS_NAMES = [
 # --------------------------------------------------
 # MODEL REGISTRY
 #
-# "path" is relative to backend/models/
-#   transformer -> a folder written by save_pretrained()
-#   bilstm_*    -> a .pt checkpoint written by torch.save()
+# One entry per deployed model. "family" is the model's key in
+# deployment_manifest.json, which supplies the saved path and the
+# truncation setting. "default_path" (relative to models/) is used
+# when the manifest has no entry for the model.
 #
-# Metrics are the *reloaded* test-set results from Section 8
-# of the notebook. Set "enabled": True to serve a model.
+# TODO: fill in the test metrics (mean ± std over the 3 seeds)
+# from the final notebook run. None shows as "n/a" in the app.
 # --------------------------------------------------
 
 MODEL_REGISTRY = {
     "bio_clinicalbert": {
         "label": "Bio_ClinicalBERT",
         "kind": "transformer",
-        "path": "bio_clinicalbert",
-        "test_accuracy": 0.8818,
-        "test_macro_f1": 0.8565,
+        "family": "Bio_ClinicalBERT",
+        "default_path": None,  # folder name depends on the selected strategy
+        "test_accuracy": None,
+        "test_accuracy_std": None,
+        "test_macro_f1": None,
+        "test_macro_f1_std": None,
         "enabled": True,
     },
     "bert_base_cased": {
         "label": "BERT-base-cased",
         "kind": "transformer",
-        "path": "bert_base_cased",
-        "test_accuracy": 0.8412,
-        "test_macro_f1": 0.8041,
+        "family": "bert-base-cased",
+        "default_path": None,
+        "test_accuracy": None,
+        "test_accuracy_std": None,
+        "test_macro_f1": None,
+        "test_macro_f1_std": None,
         "enabled": True,
     },
-    "bilstm_attn_w2v_frozen": {
-        "label": "BiLSTM + Attention (Word2Vec, frozen)",
-        "kind": "bilstm_attention",
-        "path": "bilstm_attn_word2vec_frozen.pt",
-        "test_accuracy": 0.7466,
-        "test_macro_f1": 0.6951,
+    "attention_bilstm": {
+        "label": "BiLSTM + Attention (Word2Vec skip-gram)",
+        "kind": "bilstm",
+        "family": "Attention BiLSTM",
+        "default_path": "attention_bilstm.pt",
+        "test_accuracy": None,
+        "test_accuracy_std": None,
+        "test_macro_f1": None,
+        "test_macro_f1_std": None,
         "enabled": True,
     },
-    "bilstm_attn_w2v_trainable": {
-        "label": "BiLSTM + Attention (Word2Vec, trainable)",
-        "kind": "bilstm_attention",
-        "path": "bilstm_attn_word2vec_trainable.pt",
-        "test_accuracy": 0.6959,
-        "test_macro_f1": 0.5815,
+    "baseline_bilstm": {
+        "label": "BiLSTM baseline (Word2Vec skip-gram)",
+        "kind": "bilstm",
+        "family": "Baseline BiLSTM",
+        "default_path": "baseline_bilstm.pt",
+        "test_accuracy": None,
+        "test_accuracy_std": None,
+        "test_macro_f1": None,
+        "test_macro_f1_std": None,
         "enabled": True,
-    },
-    "bilstm_baseline": {
-        "label": "BiLSTM baseline (Word2Vec, frozen)",
-        "kind": "bilstm_baseline",
-        "path": "bilstm_baseline.pt",
-        "test_accuracy": 0.5743,
-        "test_macro_f1": 0.4887,
-        "enabled": True,
-    },
-    # Weak ablation models, disabled by default (flip to True to serve them).
-    "bilstm_attn_random_trainable": {
-        "label": "BiLSTM + Attention (Random, trainable)",
-        "kind": "bilstm_attention",
-        "path": "bilstm_attn_random_trainable.pt",
-        "test_accuracy": 0.4797,
-        "test_macro_f1": 0.3715,
-        "enabled": True, #switch to false if need be bc models are performing bad
-    },
-    "bilstm_attn_random_frozen": {
-        "label": "BiLSTM + Attention (Random, frozen)",
-        "kind": "bilstm_attention",
-        "path": "bilstm_attn_random_frozen.pt",
-        "test_accuracy": 0.3074,
-        "test_macro_f1": 0.1793,
-        "enabled":  True, # same case here also switch to false if need be bc models are performing bad
     },
 }
 
 
+def ensure_nltk_resources():
+    """Download NLTK's punkt tokenizers on first use (needed by `word_tokenize`)."""
+    for resource in ["punkt", "punkt_tab"]:
+        try:
+            nltk.data.find(f"tokenizers/{resource}")
+        except LookupError:
+            nltk.download(resource, quiet=True)
+
+
+def load_manifest(model_dir=None):
+    """Read `deployment_manifest.json` from `model_dir`.
+
+    Returns:
+        dict keyed by model family ("Baseline BiLSTM", "Bio_ClinicalBERT", ...), or an
+        empty dict when the manifest does not exist.
+    """
+    path = os.path.join(model_dir or MODEL_DIR, MANIFEST_FILE)
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+# --------------------------------------------------
+# INPUT ENCODING
+# Same steps as the notebook's encode_for_bilstm / encode_for_bert.
+# --------------------------------------------------
+
+def _check_strategy(strategy):
+    """Raise ValueError for a truncation strategy the models were not trained with."""
+    if strategy not in TRUNCATION_STRATEGIES:
+        raise ValueError(
+            f"Unknown truncation strategy '{strategy}'. "
+            f"Expected one of: {', '.join(TRUNCATION_STRATEGIES)}"
+        )
+
+
+def truncate_and_pad(indices, strategy, max_len, pad_idx=0):
+    """Fit a list of token ids to exactly `max_len` positions.
+
+    Args:
+        indices: token ids (unknown words already removed).
+        strategy: "head" keeps the first `max_len` ids; "head_tail" keeps the first and
+            last `max_len // 2` ids.
+        max_len: target sequence length.
+        pad_idx: id appended to short sequences.
+
+    Returns:
+        list of `max_len` ids.
+    """
+    _check_strategy(strategy)
+
+    if len(indices) > max_len:
+        if strategy == "head":
+            return indices[:max_len]
+        half = max_len // 2
+        return indices[:half] + indices[-half:]
+
+    return indices + [pad_idx] * (max_len - len(indices))
+
+
+def encode_for_bilstm(text, vocab, strategy, max_len, pad_idx=0):
+    """Turn raw text into BiLSTM input ids.
+
+    Lower-cases and NLTK-tokenizes the text, drops words that are not in the
+    checkpoint's Word2Vec vocabulary (as in training), then truncates or pads.
+
+    Returns:
+        list of `max_len` ids.
+    """
+    indices = [vocab[word] for word in word_tokenize(text.lower()) if word in vocab]
+    return truncate_and_pad(indices, strategy, max_len, pad_idx)
+
+
+def encode_for_bert(text, tokenizer, strategy):
+    """Turn raw text into transformer inputs with the training truncation.
+
+    "head" keeps the first 512 word pieces. "head_tail" tokenizes the whole note and,
+    if it is longer than 512, keeps the first 128 and last 384 positions, so [CLS]
+    and [SEP] are preserved.
+
+    Returns:
+        dict of lists (input_ids, attention_mask and, if the tokenizer makes them,
+        token_type_ids).
+    """
+    _check_strategy(strategy)
+
+    if strategy == "head":
+        return dict(tokenizer(text, truncation=True, max_length=BERT_MAX_LEN))
+
+    full = tokenizer(text, truncation=False)
+    return {
+        key: (
+            values[:BERT_HEAD_TOKENS] + values[-BERT_TAIL_TOKENS:]
+            if len(values) > BERT_MAX_LEN
+            else values
+        )
+        for key, values in full.items()
+    }
+
+
 # --------------------------------------------------
 # BiLSTM ARCHITECTURES
-# Must match the training code exactly (same layer names).
-# Embedding weights are NOT passed in: they come from the
-# checkpoint's state_dict, so a placeholder init is fine.
+# Copied from the training notebook (same layer names, so the
+# saved state_dicts load). Embedding weights come from the
+# checkpoint's state_dict, so they are not passed in here.
 # --------------------------------------------------
 
 class BiLSTMClassifier(nn.Module):
-    """Baseline: last hidden states of a 2-layer BiLSTM."""
+    """Baseline: 2-layer BiLSTM whose last forward and backward hidden states are classified.
+
+    Sequences are not packed, so right-padding is read by the LSTM (as in training).
+
+    Args:
+        vocab_size: rows in the embedding table (vocabulary + padding index 0).
+        embedding_dim: Word2Vec vector size.
+        hidden_dim: LSTM hidden size per direction.
+        num_classes: number of specialties.
+    """
 
     def __init__(self, vocab_size, embedding_dim, hidden_dim, num_classes):
         super().__init__()
-
         self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=0)
+        self.embedding.weight.requires_grad = False
 
         self.lstm = nn.LSTM(
-            embedding_dim,
-            hidden_dim,
-            num_layers=2,
-            bidirectional=True,
-            batch_first=True,
-            dropout=0.3,
+            embedding_dim, hidden_dim, num_layers=2,
+            bidirectional=True, batch_first=True, dropout=0.3,
         )
-
         self.fc = nn.Linear(hidden_dim * 2, num_classes)
         self.dropout = nn.Dropout(0.3)
 
     def forward(self, x):
+        """Map token ids (batch, seq_len) to class logits (batch, num_classes)."""
         embedded = self.embedding(x)
-        _, (hidden, _) = self.lstm(embedded)
-        hidden = torch.cat((hidden[-2, :, :], hidden[-1, :, :]), dim=1)
+        _, (hn, _) = self.lstm(embedded)
+        hidden = torch.cat((hn[-2, :, :], hn[-1, :, :]), dim=1)
         return self.fc(self.dropout(hidden))
 
 
-class BiLSTMAttentionClassifier(nn.Module):
-    """BiLSTM with packed sequences and masked attention pooling."""
+class AttentionBiLSTM(nn.Module):
+    """2-layer BiLSTM with packed sequences and masked attention pooling.
 
-    def __init__(self, vocab_size, embedding_dim, hidden_dim, num_classes, pad_idx=0):
+    A single learned query scores every time step; padding positions (id 0) are masked
+    out before the softmax, and the attention-weighted sum of BiLSTM outputs is classified.
+
+    Args: same as `BiLSTMClassifier`.
+    """
+
+    def __init__(self, vocab_size, embedding_dim, hidden_dim, num_classes):
         super().__init__()
-
-        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=pad_idx)
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=0)
+        self.embedding.weight.requires_grad = False
 
         self.lstm = nn.LSTM(
-            input_size=embedding_dim,
-            hidden_size=hidden_dim,
-            num_layers=2,
-            bidirectional=True,
-            batch_first=True,
-            dropout=0.3,
+            embedding_dim, hidden_dim, num_layers=2,
+            bidirectional=True, batch_first=True, dropout=0.3,
         )
-
-        self.attention = nn.Linear(hidden_dim * 2, 1)
-        self.dropout = nn.Dropout(0.3)
+        self.attention_query = nn.Linear(hidden_dim * 2, 1)
         self.fc = nn.Linear(hidden_dim * 2, num_classes)
+        self.dropout = nn.Dropout(0.3)
 
-    def forward(self, x, lengths):
+    def forward(self, x):
+        """Map token ids (batch, seq_len) to class logits (batch, num_classes)."""
+        mask = x != 0
+        seq_lengths = mask.sum(dim=1).clamp(min=1).cpu()
+
         embedded = self.embedding(x)
-
         packed = pack_padded_sequence(
-            embedded,
-            lengths.cpu(),
-            batch_first=True,
-            enforce_sorted=False,
+            embedded, seq_lengths, batch_first=True, enforce_sorted=False
         )
-        packed_output, _ = self.lstm(packed)
+        packed_out, _ = self.lstm(packed)
         lstm_out, _ = pad_packed_sequence(
-            packed_output,
-            batch_first=True,
-            total_length=x.size(1),
+            packed_out, batch_first=True, total_length=x.size(1)
         )
 
-        scores = self.attention(lstm_out).squeeze(-1)
+        scores = self.attention_query(lstm_out).squeeze(-1)
+        scores = scores.masked_fill(~mask, -1e9)
+        weights = torch.softmax(scores, dim=-1).unsqueeze(-1)
 
-        positions = torch.arange(x.size(1), device=x.device).unsqueeze(0)
-        mask = positions >= lengths.to(x.device).unsqueeze(1)
-        scores = scores.masked_fill(mask, -1e9)
-
-        weights = torch.softmax(scores, dim=1)
-        context = torch.sum(lstm_out * weights.unsqueeze(-1), dim=1)
-
+        context = torch.sum(lstm_out * weights, dim=1)
         return self.fc(self.dropout(context))
+
+
+BILSTM_ARCHITECTURES = {"baseline": BiLSTMClassifier, "attention": AttentionBiLSTM}
 
 
 # --------------------------------------------------
@@ -198,53 +316,74 @@ class BiLSTMAttentionClassifier(nn.Module):
 # --------------------------------------------------
 
 class MedicalSpecialtyPredictor:
+    """Loads one registered model and classifies transcriptions with it.
 
-    def __init__(self, model_id):
+    Args:
+        model_id: key of `MODEL_REGISTRY`.
+        model_dir: folder holding the saved models and manifest (default: `MODEL_DIR`).
 
+    Raises:
+        ValueError: unknown model id, kind or truncation strategy.
+        FileNotFoundError: the model's files are missing.
+    """
+
+    def __init__(self, model_id, model_dir=None):
         if model_id not in MODEL_REGISTRY:
             raise ValueError(f"Unknown model: {model_id}")
 
         spec = MODEL_REGISTRY[model_id]
+        model_dir = model_dir or MODEL_DIR
+        deployed = load_manifest(model_dir).get(spec["family"], {})
+
+        relative_path = deployed.get("path") or spec["default_path"]
+        if relative_path is None:
+            raise FileNotFoundError(
+                f"{model_id}: no '{spec['family']}' entry in "
+                f"{os.path.join(model_dir, MANIFEST_FILE)}"
+            )
 
         self.model_id = model_id
         self.kind = spec["kind"]
-        self.path = os.path.join(MODEL_DIR, spec["path"])
+        self.path = os.path.join(model_dir, relative_path)
+        self.truncation = deployed.get("truncation")
+        self.max_seq_len = deployed.get("max_seq_len")
 
         self.model = None
         self.tokenizer = None
         self.vocab = None
         self.labels = None
-        self.max_seq_len = 256
         self.pad_idx = 0
-        self.unk_idx = None
 
         if not os.path.exists(self.path):
             raise FileNotFoundError(f"Model file not found: {self.path}")
 
         if self.kind == "transformer":
             self._load_transformer()
-        elif self.kind in ("bilstm_baseline", "bilstm_attention"):
+        elif self.kind == "bilstm":
             self._load_bilstm()
         else:
             raise ValueError(f"Unknown model kind: {self.kind}")
+
+        _check_strategy(self.truncation)
 
     # ----------------------------------------------
     # LOADERS
     # ----------------------------------------------
 
     def _load_transformer(self):
-
+        """Load a save_pretrained() folder; truncation comes from the manifest (default: head)."""
         self.tokenizer = AutoTokenizer.from_pretrained(self.path)
-        self.model = AutoModelForSequenceClassification.from_pretrained(
-            self.path
-        ).to(DEVICE)
+        self.model = AutoModelForSequenceClassification.from_pretrained(self.path).to(DEVICE)
         self.model.eval()
+
+        self.truncation = self.truncation or "head"
+        self.max_seq_len = BERT_MAX_LEN
 
         id2label = self.model.config.id2label
         names = [id2label[i] for i in range(len(id2label))]
 
         # Older saves have generic LABEL_0 names; fall back to the known list.
-        if all(str(n).startswith("LABEL_") for n in names):
+        if all(str(name).startswith("LABEL_") for name in names):
             names = FALLBACK_CLASS_NAMES
 
         if len(names) != self.model.config.num_labels:
@@ -253,103 +392,77 @@ class MedicalSpecialtyPredictor:
                 f"{self.model.config.num_labels} outputs"
             )
 
-        self.labels = names
+        self.labels = list(names)
 
     def _load_bilstm(self):
-
+        """Rebuild a BiLSTM from its checkpoint; truncation and vocabulary come from the checkpoint."""
         # Plain dicts/lists/tensors only, so weights_only=True is safe.
         ckpt = torch.load(self.path, map_location="cpu", weights_only=True)
 
+        architecture = ckpt["architecture"]
+        if architecture not in BILSTM_ARCHITECTURES:
+            raise ValueError(f"{self.model_id}: unknown BiLSTM architecture '{architecture}'")
+
         self.vocab = ckpt["vocab"]
-        self.labels = ckpt["label_names"]
+        self.labels = list(ckpt["label_names"])
+        self.pad_idx = ckpt.get("pad_idx", 0)
+        self.truncation = ckpt["truncation"]
         self.max_seq_len = ckpt["max_seq_len"]
 
-        if self.kind == "bilstm_baseline":
-            model = BiLSTMClassifier(
-                ckpt["vocab_size"],
-                ckpt["embedding_dim"],
-                ckpt["hidden_dim"],
-                ckpt["num_classes"],
-            )
-        else:
-            self.pad_idx = ckpt["pad_idx"]
-            self.unk_idx = ckpt["unk_idx"]
-            model = BiLSTMAttentionClassifier(
-                ckpt["vocab_size"],
-                ckpt["embedding_dim"],
-                ckpt["hidden_dim"],
-                ckpt["num_classes"],
-                pad_idx=self.pad_idx,
-            )
-
+        model = BILSTM_ARCHITECTURES[architecture](
+            ckpt["vocab_size"],
+            ckpt["embedding_dim"],
+            ckpt["hidden_dim"],
+            ckpt["num_classes"],
+        )
         model.load_state_dict(ckpt["state_dict"])
         self.model = model.to(DEVICE).eval()
 
     # ----------------------------------------------
-    # PROBABILITIES
+    # PREDICTION
     # ----------------------------------------------
 
-    def _probs_baseline(self, text):
-        # Baseline was trained with out-of-vocabulary words dropped.
-        tokens = word_tokenize(text.lower())
-        indices = [self.vocab[t] for t in tokens if t in self.vocab]
-        indices = indices[: self.max_seq_len]
-        indices += [0] * (self.max_seq_len - len(indices))
+    def probabilities(self, text):
+        """Softmax probabilities over all classes for one transcription.
 
-        x = torch.tensor([indices], dtype=torch.long, device=DEVICE)
-
+        Returns:
+            1-D float tensor of length `len(self.labels)`, on the CPU.
+        """
         with torch.no_grad():
-            return torch.softmax(self.model(x), dim=1)[0]
+            if self.kind == "bilstm":
+                ids = encode_for_bilstm(
+                    text, self.vocab, self.truncation, self.max_seq_len, self.pad_idx
+                )
+                x = torch.tensor([ids], dtype=torch.long, device=DEVICE)
+                logits = self.model(x)
+            else:
+                encoded = encode_for_bert(text, self.tokenizer, self.truncation)
+                inputs = {
+                    key: torch.tensor([values], device=DEVICE)
+                    for key, values in encoded.items()
+                }
+                logits = self.model(**inputs).logits
 
-    def _probs_attention(self, text):
-        # Attention models map unknown words to UNK and use true lengths.
-        tokens = word_tokenize(text.lower())
-        indices = [self.vocab.get(t, self.unk_idx) for t in tokens]
-        indices = indices[: self.max_seq_len]
-
-        if not indices:
-            indices = [self.unk_idx]
-
-        length = len(indices)
-        indices += [self.pad_idx] * (self.max_seq_len - length)
-
-        x = torch.tensor([indices], dtype=torch.long, device=DEVICE)
-        lengths = torch.tensor([length], dtype=torch.long)
-
-        with torch.no_grad():
-            return torch.softmax(self.model(x, lengths), dim=1)[0]
-
-    def _probs_transformer(self, text):
-        inputs = self.tokenizer(
-            text,
-            truncation=True,
-            max_length=512,
-            padding=True,
-            return_tensors="pt",
-        ).to(DEVICE)
-
-        with torch.no_grad():
-            return torch.softmax(self.model(**inputs).logits, dim=1)[0]
-
-    # ----------------------------------------------
-    # COMMON PREDICTION FUNCTION
-    # ----------------------------------------------
+        return torch.softmax(logits.float(), dim=-1)[0].cpu()
 
     def predict(self, text):
+        """Classify one transcription.
 
+        Returns:
+            dict with "predicted_specialty", its "confidence", and "top_predictions"
+            (the 3 most likely specialties with their confidences).
+
+        Raises:
+            ValueError: `text` is not a non-empty string.
+        """
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Please provide a non-empty clinical transcription.")
 
-        if self.kind == "bilstm_baseline":
-            probabilities = self._probs_baseline(text)
-        elif self.kind == "bilstm_attention":
-            probabilities = self._probs_attention(text)
-        else:
-            probabilities = self._probs_transformer(text)
+        probabilities = self.probabilities(text)
 
         top_indices = torch.topk(
             probabilities, k=min(3, len(self.labels))
-        ).indices.cpu().tolist()
+        ).indices.tolist()
 
         predicted_idx = top_indices[0]
 

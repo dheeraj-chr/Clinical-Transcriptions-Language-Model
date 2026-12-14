@@ -1,30 +1,23 @@
 # Clinical Specialty Classifier
 
-Classifies clinical transcriptions (MTSamples) into one of 13 medical specialties. The project (CS6120 final project) compares BiLSTM models trained on custom Word2Vec embeddings with fine-tuned transformers, and serves them through a FastAPI backend and a Streamlit frontend.
+Classifies clinical transcriptions (MTSamples) into one of 13 medical specialties. The project (CS6120 final project) compares BiLSTM models built on custom Word2Vec skip-gram embeddings with fine-tuned transformers (Bio_ClinicalBERT and BERT-base-cased), and serves the four selected models through a FastAPI backend, a Streamlit frontend and a command-line demo.
 
 > **Research prototype only.** Predictions are not medical diagnoses and are not a substitute for clinical review.
 
 ## Results
 
-Held-out test split (stratified). Numbers are from reloading the saved checkpoints and re-evaluating them (notebook Section 8).
+Held-out, stratified test split (296 notes). Every configuration is trained with 3 seeds (42, 100, 2023) and reported as mean ± std; the configuration of each model family is chosen by mean validation macro-F1.
 
-| Model | Embeddings | Test accuracy | Test macro-F1 |
+<!-- TODO: fill in from the final notebook run (Section 5, df_final_comparison). -->
+
+| Model | Selected configuration | Test accuracy | Test macro-F1 |
 |---|---|---|---|
-| Bio_ClinicalBERT (fine-tuned) | pretrained | 0.882 | 0.857 |
-| BERT-base-cased (fine-tuned) | pretrained | 0.841 | 0.804 |
-| BiLSTM + Attention | Word2Vec, frozen | 0.747 | 0.695 |
-| BiLSTM + Attention | Word2Vec, trainable | 0.696 | 0.582 |
-| BiLSTM baseline | Word2Vec, frozen | 0.574 | 0.489 |
-| BiLSTM + Attention | Random, trainable | 0.480 | 0.372 |
-| BiLSTM + Attention | Random, frozen | 0.307 | 0.179 |
+| Bio_ClinicalBERT | TBD | TBD | TBD |
+| BERT-base-cased | TBD | TBD | TBD |
+| BiLSTM + Attention (skip-gram) | TBD | TBD | TBD |
+| BiLSTM baseline (skip-gram) | TBD | TBD | TBD |
 
-Takeaways:
-
-- Domain-specific pretraining helps: Bio_ClinicalBERT beats BERT-base-cased.
-- Both transformers clearly beat every BiLSTM.
-- Among LSTMs, Word2Vec trained on the corpus matters far more than the other choices: random embeddings perform poorly whether frozen or trainable.
-- Freezing the Word2Vec embeddings beat fine-tuning them on this small dataset.
-- The attention BiLSTM improves on the baseline, but it also adds packed sequences, UNK handling and gradient clipping, so the gain is not purely from attention.
+The app serves, for each family, the checkpoint of the seed with the best validation macro-F1 (notebook Sections 6 and 8 reload these checkpoints and replicate their test metrics). The embedding ablation (Word2Vec vs random, frozen vs trainable) is reported in the notebook only; those models are not served.
 
 ## Data and preprocessing
 
@@ -34,7 +27,7 @@ Source: `mtsamples.csv` (medical transcriptions).
 2. Remove transcriptions that appear under more than one specialty, then deduplicate.
 3. Drop specialties with fewer than 30 samples (this also removes Dermatology).
 4. Normalize whitespace.
-5. Stratified split: 80% train+val / 20% test, then 90% / 10% of the train portion for train / val (about 72 / 8 / 20 overall).
+5. Stratified split: 80% train+val / 20% test, then 90% / 10% of the train portion for train / val (1062 / 119 / 296 notes).
 
 The 13 resulting classes:
 
@@ -42,62 +35,82 @@ Cardiovascular / Pulmonary, ENT - Otolaryngology, Gastroenterology, General Medi
 
 ## Models
 
-**BiLSTM baseline.** Word2Vec (128-d, window 5, min_count 2, 20 epochs, trained on the train split only), frozen embeddings, 2-layer bidirectional LSTM (hidden 128, dropout 0.3), final hidden states for classification. Max length 256, out-of-vocabulary words dropped.
+**Word2Vec embeddings.** Skip-gram Word2Vec (gensim, 128-d, window 5, min_count 2, 20 epochs) trained on the lower-cased, NLTK-tokenized train split only. The embeddings are frozen in both BiLSTMs. Words outside the Word2Vec vocabulary are dropped, both in training and in the app.
 
-**BiLSTM + Attention (ablation).** Same encoder, plus packed sequences, an UNK token, masked attention pooling and gradient clipping. Four embedding variants: Word2Vec or random initialisation, each frozen or trainable.
+**BiLSTM baseline.** 2-layer bidirectional LSTM (hidden 128 per direction, dropout 0.3); the last forward and backward hidden states feed a linear classifier.
 
-**Transformers.** `emilyalsentzer/Bio_ClinicalBERT` and `bert-base-cased`, fine-tuned with AdamW (lr 2e-5), linear warmup, mixed precision, batch size 8, max length 512, up to 5 epochs with early stopping on validation macro-F1.
+**BiLSTM + Attention.** Same encoder with packed sequences and masked attention pooling: a learned query scores every time step, padding is masked out, and the attention-weighted sum of the BiLSTM outputs is classified.
 
-All models select their best checkpoint by validation macro-F1.
+Both BiLSTMs: Adam (lr 1e-3, weight decay 1e-5), batch size 32, up to 30 epochs with early stopping on validation macro-F1 (patience 3). Each architecture is trained with four truncation settings: `head` or `head_tail` at 256 or 512 tokens.
+
+**Transformers.** `emilyalsentzer/Bio_ClinicalBERT` and `bert-base-cased`, fine-tuned with AdamW (lr 2e-5, weight decay 0.01), linear warmup (10%), gradient clipping at 1.0, mixed precision, batch size 8, up to 10 epochs with early stopping on validation macro-F1 (patience 2). Each is trained with two truncation settings at 512 word pieces.
+
+**Truncation strategies.**
+
+| Strategy | BiLSTM (max length *n*) | Transformers (512 word pieces) |
+|---|---|---|
+| `head` | first *n* tokens | first 512 |
+| `head_tail` | first *n*/2 and last *n*/2 tokens | first 128 and last 384 |
+
+The app applies the strategy each deployed model was trained with: BiLSTMs read it from their checkpoint, transformers from `deployment_manifest.json`.
 
 ## Repository layout
 
 ```
 .
-├── notebook / CS6120_..._FINALE.py     # training, evaluation, saving (Colab)
-├── backend/
-│   ├── app/
-│   │   ├── main.py                     # FastAPI app
-│   │   ├── predictor.py                # model registry + inference
-│   │   └── sample_notes.py             # synthetic notes for tests/demo
-│   ├── models/                         # saved checkpoints (not in git)
-│   ├── tests/                          # pytest suite
-│   ├── demo.py                         # CLI demo
-│   └── pytest.ini
-└── frontend/
-    └── streamlit_app.py
+├── app/
+│   ├── main.py              # FastAPI app
+│   ├── predictor.py         # model registry, input encoding, inference
+│   └── sample_notes.py      # synthetic notes for the demo and tests
+├── frontend/
+│   └── streamlit_app.py     # Streamlit UI (talks to the API)
+├── notebooks/               # training notebook (Colab)
+├── tests/                   # pytest suite
+├── models/                  # trained models (not in git, see below)
+├── demo.py                  # command-line demo
+├── pytest.ini
+└── requirements.txt
 ```
 
-Adjust the paths in the commands below if your layout differs.
+All commands below are run from the repo root.
 
 ## Setup
 
+Python 3.11:
+
 ```bash
-pip install torch transformers nltk fastapi uvicorn streamlit requests pandas pytest httpx
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-`httpx` is only needed for the API tests. NLTK's `punkt` and `punkt_tab` tokenizers are downloaded automatically on first run.
+NLTK's `punkt` and `punkt_tab` tokenizers are downloaded automatically on first run.
 
 ### Model files
 
-Train with the notebook, which saves everything to `clinical_classification_models/` on Google Drive. Copy these into `backend/models/`:
+The trained models are not in git (the two transformers are about 434 MB each).
+
+<!-- TODO: add the download link (Google Drive or Hugging Face Hub). -->
+
+1. Download the models folder: **link TBD**.
+2. Put its contents in `models/` at the repo root (or symlink `models` to it):
 
 ```
-backend/models/
-├── bio_clinicalbert/                      # folder (save_pretrained)
-├── bert_base_cased/                       # folder (save_pretrained)
-├── bilstm_baseline.pt
-├── bilstm_attn_word2vec_frozen.pt
-├── bilstm_attn_word2vec_trainable.pt
-├── bilstm_attn_random_trainable.pt
-└── bilstm_attn_random_frozen.pt
+models/
+├── deployment_manifest.json        # which files to load and how to truncate
+├── baseline_bilstm.pt
+├── attention_bilstm.pt
+├── bio_clinicalbert_<strategy>/    # e.g. bio_clinicalbert_head_tail/
+└── bert-base-cased_<strategy>/
 ```
 
-A missing model is skipped at startup (the API logs the error and keeps running); `/health` lists failed models.
+The notebook writes all of these to its `MODEL_DIR` on Google Drive (Section 6 saves the models, Section 7 the manifest). The transformer folder names depend on the selected truncation strategy; the app finds them through the manifest.
+
+A missing model is skipped at startup (the API logs the error and keeps running), and `/health` lists the models that failed to load.
 
 ## Running
 
-Backend (from `backend/`):
+Backend:
 
 ```bash
 uvicorn app.main:app --reload
@@ -111,7 +124,7 @@ Frontend (new terminal):
 streamlit run frontend/streamlit_app.py
 ```
 
-The app expects the API at `http://127.0.0.1:8000` (change `API_URL` at the top of `streamlit_app.py`). It builds its model list from the API, so it always matches what the backend loaded.
+The frontend expects the API at `http://127.0.0.1:8000` (change `API_URL` at the top of `streamlit_app.py`) and builds its model list from the API, so it always matches what the backend loaded.
 
 Frontend pages: **Single Prediction**, **Model Comparison**, **Batch Inference** (CSV with a `transcription` column), **Model Performance**, **Prediction History**.
 
@@ -120,8 +133,10 @@ Frontend pages: **Single Prediction**, **Model Comparison**, **Batch Inference**
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Status, loaded models, models that failed to load |
-| `GET /models` | Loaded models with labels and test metrics |
+| `GET /models` | Loaded models with labels, truncation settings and test metrics |
 | `POST /predict` | Classify one transcription |
+
+Model ids: `bio_clinicalbert` (default), `bert_base_cased`, `attention_bilstm`, `baseline_bilstm`.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/predict \
@@ -129,7 +144,7 @@ curl -X POST http://127.0.0.1:8000/predict \
   -d '{"transcription": "Chest pain radiating to the left arm with shortness of breath.", "model": "bio_clinicalbert"}'
 ```
 
-Response:
+Response (values are illustrative):
 
 ```json
 {
@@ -144,31 +159,60 @@ Response:
 }
 ```
 
-(Values are illustrative.) Model ids: `bio_clinicalbert`, `bert_base_cased`, `bilstm_attn_w2v_frozen`, `bilstm_attn_w2v_trainable`, `bilstm_baseline`, `bilstm_attn_random_trainable`, `bilstm_attn_random_frozen`. The old id `bilstm` is an alias for `bilstm_baseline`.
+Errors: `400` for an unknown or unloaded model or a blank transcription, `422` for a missing or empty `transcription` field, `500` if inference fails.
 
-Models are enabled or disabled in `MODEL_REGISTRY` in `backend/app/predictor.py` (`"enabled": True/False`).
+Models are registered in `MODEL_REGISTRY` in `app/predictor.py`; set `"enabled": False` to stop serving one.
 
-## Tests and demo
-to be completed...
+## Demo
 
-The tests check class-order consistency, output schema, determinism, rejection of empty input, robustness to unusual input (very long, gibberish, non-English), API behaviour, and a loose accuracy floor on the synthetic notes for the transformers. Missing model files cause skips, not failures.
+`demo.py` runs the models without the API, on predefined notes or on your own text:
+
+```bash
+python demo.py                                      # all models on the 10 sample notes
+python demo.py --models bio_clinicalbert baseline_bilstm
+python demo.py --no-headers                         # strip 'SUBJECTIVE:'-style headers first
+python demo.py --text "Patient has chest pain radiating to the left arm."
+python demo.py --file note.txt --models bio_clinicalbert
+```
+
+The sample notes (`app/sample_notes.py`) are synthetic: nine cover trained specialties and one (Dermatology) is deliberately out of scope.
+
+## Tests
+
+```bash
+pytest
+```
+
+| File | Covers |
+|---|---|
+| `tests/test_encoding.py` | `head` / `head_tail` truncation for BiLSTMs and transformers, padding, dropping unknown words |
+| `tests/test_predictor.py` | Loading checkpoints, truncation read from the checkpoint or manifest, 13 labels, output format, probabilities summing to 1, padding ignored by the attention model, error cases |
+| `tests/test_registry.py` | Registry entries, metrics ranges, class list, registry vs manifest |
+| `tests/test_api.py` | `/`, `/health`, `/models`, `/predict` and its error cases (FastAPI `TestClient`) |
+| `tests/test_sample_notes.py` | `strip_headers`, sample labels |
+| `tests/test_real_models.py` | The downloaded models: load, 13 classes, probabilities, transformer input length |
+
+Most tests use small randomly initialised BiLSTM checkpoints in the notebook's format, so they run without the trained models. Tests that need the trained models are **skipped** when `models/` is not set up.
 
 ## Notebook outline
 
-1. Imports and setup
-2. Data preprocessing and splits
-3. BiLSTM baseline, then the attention BiLSTM embedding ablation
-4. Transformer fine-tuning
-5. Combined comparison tables and plots
-6. Saving models and checkpoints
-7. Inference with saved models
+`notebooks/CS6120_Final_Project_Notebook.ipynb` (run on Colab with a GPU):
+
+1. Imports and global setup (run flags, Google Drive paths, seeds)
+2. Data preprocessing and stratified splits
+3. BiLSTMs with skip-gram Word2Vec embeddings: truncation × length grid over 3 seeds, length-bracket error analysis, embedding ablation
+4. Bio_ClinicalBERT and BERT-base-cased: `head` vs `head_tail` over 3 seeds
+5. Combined statistics and model selection
+6. Saving the selected models
+7. Inference with the saved models (writes `deployment_manifest.json`)
 8. Reloading checkpoints and replicating test metrics
+9. Unit tests
 
 ## Limitations
 
 - Only 13 specialties. Notes from other specialties (e.g. Dermatology, dropped for having fewer than 30 samples) are forced into one of the 13 classes.
 - Some classes overlap clinically (e.g. Urology vs Nephrology, General Medicine as a catch-all, Cardiovascular and Pulmonary merged), which limits achievable accuracy.
 - MTSamples is a small, public set of transcriptions; results may not transfer to real clinical notes.
-- Transformer input is truncated to 512 tokens and LSTM input to 256.
+- Long notes are truncated (BiLSTMs to 256 or 512 tokens, transformers to 512 word pieces), so part of the note is not seen.
 - Confidence values are raw softmax scores, not calibrated probabilities.
-- Single seed, single split: differences of a few points between close models may be noise. The BiLSTM baseline's training loop is not fully seeded, so re-running it can change its numbers.
+- 3 seeds on a single split: differences smaller than the seed-to-seed spread may be noise.

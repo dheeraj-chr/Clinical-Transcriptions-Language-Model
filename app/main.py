@@ -1,12 +1,18 @@
+"""FastAPI backend that serves the deployed specialty classifiers.
+
+Run from the repo root:
+
+    uvicorn app.main:app --reload
+"""
+
 import logging
 from contextlib import asynccontextmanager
 
-import nltk
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor
+from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor, ensure_nltk_resources
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -14,21 +20,14 @@ logger = logging.getLogger("uvicorn.error")
 predictors = {}
 failed_models = {}
 
-# Old ids still accepted by clients
-MODEL_ALIASES = {"bilstm": "bilstm_baseline"}
-
-
-def ensure_nltk_resources() -> None:
-    for resource in ["punkt", "punkt_tab"]:
-        try:
-            nltk.data.find(f"tokenizers/{resource}")
-        except LookupError:
-            nltk.download(resource, quiet=True)
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Load every enabled model once at startup and release them at shutdown.
 
+    A model that fails to load is recorded in `failed_models` (shown by /health)
+    instead of stopping the API.
+    """
     ensure_nltk_resources()
 
     logger.info("Loading models...")
@@ -74,6 +73,7 @@ app.add_middleware(
 
 
 class PredictionRequest(BaseModel):
+    """Body of POST /predict."""
 
     transcription: str = Field(
         ...,
@@ -89,6 +89,7 @@ class PredictionRequest(BaseModel):
 
 @app.get("/")
 def read_root():
+    """Short API description and the ids of the loaded models."""
     return {
         "message": "Medical Specialty Classification API",
         "available_models": list(predictors.keys()),
@@ -97,6 +98,7 @@ def read_root():
 
 @app.get("/health")
 def health_check():
+    """API status: "healthy" if at least one model loaded, plus loaded and failed models."""
     return {
         "status": "healthy" if predictors else "degraded",
         "loaded_models": list(predictors.keys()),
@@ -106,7 +108,7 @@ def health_check():
 
 @app.get("/models")
 def list_models():
-    """Loaded models with display names and held-out test metrics."""
+    """Loaded models with display names and held-out test metrics (mean and std over seeds)."""
     return {
         "models": [
             {
@@ -114,7 +116,11 @@ def list_models():
                 "label": MODEL_REGISTRY[model_id]["label"],
                 "kind": MODEL_REGISTRY[model_id]["kind"],
                 "test_accuracy": MODEL_REGISTRY[model_id]["test_accuracy"],
+                "test_accuracy_std": MODEL_REGISTRY[model_id]["test_accuracy_std"],
                 "test_macro_f1": MODEL_REGISTRY[model_id]["test_macro_f1"],
+                "test_macro_f1_std": MODEL_REGISTRY[model_id]["test_macro_f1_std"],
+                "truncation": predictors[model_id].truncation,
+                "max_seq_len": predictors[model_id].max_seq_len,
             }
             for model_id in MODEL_REGISTRY
             if model_id in predictors
@@ -124,9 +130,14 @@ def list_models():
 
 @app.post("/predict")
 def predict(request: PredictionRequest):
+    """Classify one transcription with the requested model.
 
+    Returns the model id, the predicted specialty, its confidence and the top 3
+    predictions. Responds 400 for an unknown or unloaded model or a blank
+    transcription, 422 for an empty or missing transcription field, and 500 if
+    inference fails.
+    """
     model_name = request.model.lower()
-    model_name = MODEL_ALIASES.get(model_name, model_name)
 
     if model_name not in predictors:
         raise HTTPException(

@@ -5,7 +5,6 @@ notebook's checkpoint format, so they need no trained model files. Tests that ne
 real models use `real_model_dir` and are skipped when `models/` is not set up.
 """
 
-import json
 import os
 
 import pytest
@@ -15,7 +14,6 @@ from app import predictor
 from app.predictor import (
     BILSTM_ARCHITECTURES,
     FALLBACK_CLASS_NAMES,
-    MANIFEST_FILE,
     MODEL_REGISTRY,
     ensure_nltk_resources,
 )
@@ -30,11 +28,9 @@ TOY_VOCAB = {
     )
 }
 
-# Synthetic deployment: (architecture, file name, truncation, max_seq_len)
-TOY_BILSTMS = {
-    "Baseline BiLSTM": ("baseline", "baseline_bilstm.pt", "head", 64),
-    "Attention BiLSTM": ("attention", "attention_bilstm.pt", "head_tail", 32),
-}
+# Every BiLSTM in the registry, written as a toy checkpoint with its registry settings.
+TOY_BILSTM_IDS = [mid for mid, spec in MODEL_REGISTRY.items() if spec["kind"] == "bilstm"]
+TRANSFORMER_IDS = [mid for mid, spec in MODEL_REGISTRY.items() if spec["kind"] == "transformer"]
 
 
 def write_toy_bilstm(path, architecture, truncation, max_seq_len, seed=0):
@@ -72,20 +68,14 @@ def nltk_resources():
 
 @pytest.fixture(scope="session")
 def toy_model_dir(tmp_path_factory):
-    """Folder with the two toy BiLSTMs and a manifest listing only them (no transformers)."""
+    """Folder with a toy checkpoint for every registered BiLSTM (no transformers)."""
     model_dir = tmp_path_factory.mktemp("models")
-    manifest = {}
-    for family, (architecture, filename, truncation, max_len) in TOY_BILSTMS.items():
-        write_toy_bilstm(model_dir / filename, architecture, truncation, max_len)
-        manifest[family] = {
-            "config": f"{architecture}_{truncation}_{max_len}",
-            "path": filename,
-            "kind": "bilstm",
-            "truncation": truncation,
-            "max_seq_len": max_len,
-            "best_seed": 42,
-        }
-    (model_dir / MANIFEST_FILE).write_text(json.dumps(manifest))
+    for seed, model_id in enumerate(TOY_BILSTM_IDS):
+        spec = MODEL_REGISTRY[model_id]
+        architecture = "attention" if spec["family"] == "attention_bilstm" else "baseline"
+        write_toy_bilstm(
+            model_dir / spec["path"], architecture, spec["truncation"], spec["max_seq_len"], seed
+        )
     return str(model_dir)
 
 
@@ -98,15 +88,11 @@ def use_toy_models(toy_model_dir, monkeypatch):
 
 @pytest.fixture(scope="session")
 def real_model_dir():
-    """The repo's models/ folder; skips the test unless the manifest and every model are there."""
-    manifest_path = os.path.join(predictor.MODEL_DIR, MANIFEST_FILE)
-    if not os.path.exists(manifest_path):
-        pytest.skip(f"trained models not available ({manifest_path} missing)")
-
-    manifest = predictor.load_manifest()
-    for spec in MODEL_REGISTRY.values():
-        entry = manifest.get(spec["family"])
-        if entry is None or not os.path.exists(os.path.join(predictor.MODEL_DIR, entry["path"])):
-            pytest.skip(f"trained model for '{spec['family']}' not available")
-
+    """The repo's models/ folder; skips the test unless every registered model is there."""
+    missing = [
+        spec["path"] for spec in MODEL_REGISTRY.values()
+        if not os.path.exists(os.path.join(predictor.MODEL_DIR, spec["path"]))
+    ]
+    if missing:
+        pytest.skip(f"trained models not available (missing: {', '.join(missing)})")
     return predictor.MODEL_DIR

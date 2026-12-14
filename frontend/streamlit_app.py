@@ -132,10 +132,22 @@ api_ok, api_status = check_api_health()
 
 MODELS = fetch_models() if api_ok else []
 
-# display label -> model id, and display label -> metadata (best model first)
-MODEL_NAMES = {m["label"]: m["id"] for m in MODELS}
-MODEL_INFO = {m["label"]: m for m in MODELS}
+BEST_MARK = "★"
+
+
+def display_label(model):
+    """Label shown in the UI; the best configuration of each family gets a ★ prefix."""
+    return f"{BEST_MARK} {model['label']}" if model.get("best_in_family") else model["label"]
+
+
+# display label -> model id, and display label -> metadata (API order: by family)
+MODEL_NAMES = {display_label(m): m["id"] for m in MODELS}
+MODEL_INFO = {display_label(m): m for m in MODELS}
 MODEL_OPTIONS = list(MODEL_NAMES.keys())
+
+# The best model of each family (strongest family first)
+BEST_OPTIONS = [label for label, m in MODEL_INFO.items() if m.get("best_in_family")]
+DEFAULT_OPTION = BEST_OPTIONS[0] if BEST_OPTIONS else (MODEL_OPTIONS[0] if MODEL_OPTIONS else None)
 
 
 def format_metric(mean, std=None):
@@ -196,9 +208,22 @@ st.sidebar.divider()
 
 st.sidebar.markdown("### Available models")
 
-for label in MODEL_OPTIONS:
-    f1 = MODEL_INFO[label].get("test_macro_f1")
-    st.sidebar.write(f"• {label} (F1 {format_metric(f1)})")
+families = {}
+for m in MODELS:
+    families.setdefault(m.get("family_label", m["label"]), []).append(m)
+
+for family_label, variants in families.items():
+    lines = []
+    for m in variants:
+        variant = f'{m.get("truncation")} {m.get("max_seq_len")}'
+        line = f'{variant} · test F1 {format_metric(m.get("test_macro_f1"))}'
+        lines.append(f"- **{BEST_MARK} {line}**" if m.get("best_in_family") else f"- {line}")
+    st.sidebar.markdown(f"**{family_label}**\n" + "\n".join(lines))
+
+st.sidebar.caption(
+    f"{BEST_MARK} = best configuration of its family, selected by mean "
+    "validation macro-F1."
+)
 
 st.sidebar.divider()
 
@@ -324,14 +349,15 @@ if page == "Single Prediction":
         selected_model = st.selectbox(
             "Select classification model",
             MODEL_OPTIONS,
+            index=MODEL_OPTIONS.index(DEFAULT_OPTION),
+            help=f"{BEST_MARK} marks the best configuration of each model family.",
         )
 
     with col2:
-        st.write("")
-        st.write("")
-        compare_instead = st.checkbox(
-            "Run all models instead",
-            value=False,
+        run_scope = st.radio(
+            "Models to run",
+            ["Selected model", "Best of each family", "All models"],
+            horizontal=True,
         )
 
     run_button = st.button(
@@ -352,9 +378,11 @@ if page == "Single Prediction":
             )
 
         else:
-            selected_models = (
-                MODEL_OPTIONS if compare_instead else [selected_model]
-            )
+            selected_models = {
+                "Selected model": [selected_model],
+                "Best of each family": BEST_OPTIONS,
+                "All models": MODEL_OPTIONS,
+            }[run_scope]
 
             try:
                 with st.spinner("Running model inference..."):
@@ -401,7 +429,8 @@ elif page == "Model Comparison":
     compare_models = st.multiselect(
         "Models to compare",
         MODEL_OPTIONS,
-        default=MODEL_OPTIONS,
+        default=BEST_OPTIONS,
+        help=f"Defaults to the best ({BEST_MARK}) configuration of each family.",
     )
 
     if st.button(
@@ -492,7 +521,7 @@ elif page == "Batch Inference":
     batch_models = st.multiselect(
         "Models to run",
         MODEL_OPTIONS,
-        default=MODEL_OPTIONS[:1],  # best model by default
+        default=[DEFAULT_OPTION],  # best model by default
     )
 
     if uploaded_file is not None:
@@ -637,18 +666,22 @@ elif page == "Model Performance":
 
     st.write(
         "Results on the held-out, stratified test split from the "
-        "training notebook: mean ± std over 3 training seeds."
+        "training notebook: mean ± std over 3 training seeds. "
+        f"{BEST_MARK} marks the configuration of each family with the highest "
+        "mean validation macro-F1, the selection rule used in the notebook."
     )
 
     require_models()
 
     perf_df = pd.DataFrame([
         {
-            "Model": m["label"],
-            "Type": (
-                "Transformer" if m["kind"] == "transformer" else "BiLSTM"
+            "Model": display_label(m),
+            "Family": m.get("family_label", ""),
+            "Best in family": BEST_MARK if m.get("best_in_family") else "",
+            "Truncation": f'{m.get("truncation")} {m.get("max_seq_len")}',
+            "Val macro-F1 (mean ± std)": format_metric(
+                m.get("val_macro_f1"), m.get("val_macro_f1_std")
             ),
-            "Truncation": f'{m.get("truncation")}-{m.get("max_seq_len")}',
             "Test accuracy": m["test_accuracy"],
             "Test macro-F1": m["test_macro_f1"],
             "Accuracy (mean ± std)": format_metric(
@@ -689,7 +722,10 @@ elif page == "Model Performance":
 
     st.caption(
         "Macro-F1 weights every specialty equally, so it is lower than "
-        "accuracy when small classes are harder to predict."
+        "accuracy when small classes are harder to predict. The best "
+        "configuration is chosen on validation data, so a non-starred variant "
+        "can score slightly higher on the test split (e.g. Bio_ClinicalBERT "
+        "head_tail); such gaps are within the seed-to-seed spread."
     )
 
 

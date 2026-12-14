@@ -1,36 +1,38 @@
 """MedicalSpecialtyPredictor on toy BiLSTM checkpoints (no trained model files needed)."""
 
-import json
-
 import pytest
 import torch
 
 from app.predictor import (
     FALLBACK_CLASS_NAMES,
-    MANIFEST_FILE,
     MODEL_REGISTRY,
     MedicalSpecialtyPredictor,
 )
-from tests.conftest import TOY_BILSTMS, write_toy_bilstm
+from tests.conftest import TOY_BILSTM_IDS, write_toy_bilstm
 
-BILSTM_IDS = [mid for mid, spec in MODEL_REGISTRY.items() if spec["kind"] == "bilstm"]
 NOTE = "The patient reports chest pain radiating to the left arm and a history of heart disease."
 
 
 @pytest.fixture(scope="module")
 def toy_predictors(toy_model_dir):
-    return {mid: MedicalSpecialtyPredictor(mid, model_dir=toy_model_dir) for mid in BILSTM_IDS}
+    return {mid: MedicalSpecialtyPredictor(mid, model_dir=toy_model_dir) for mid in TOY_BILSTM_IDS}
 
 
-def test_truncation_is_read_from_checkpoint(toy_predictors):
+def test_every_bilstm_variant_loads(toy_predictors):
+    assert set(toy_predictors) == set(TOY_BILSTM_IDS)
+    assert len(toy_predictors) == 8
+
+
+def test_truncation_matches_registry(toy_predictors):
     for model_id, pred in toy_predictors.items():
-        _, _, truncation, max_len = TOY_BILSTMS[MODEL_REGISTRY[model_id]["family"]]
-        assert (pred.truncation, pred.max_seq_len) == (truncation, max_len)
+        spec = MODEL_REGISTRY[model_id]
+        assert (pred.truncation, pred.max_seq_len) == (spec["truncation"], spec["max_seq_len"])
 
 
-def test_architecture_is_read_from_checkpoint(toy_predictors):
-    assert type(toy_predictors["baseline_bilstm"].model).__name__ == "BiLSTMClassifier"
-    assert type(toy_predictors["attention_bilstm"].model).__name__ == "AttentionBiLSTM"
+def test_architecture_matches_family(toy_predictors):
+    for model_id, pred in toy_predictors.items():
+        expected = "AttentionBiLSTM" if pred.family == "attention_bilstm" else "BiLSTMClassifier"
+        assert type(pred.model).__name__ == expected, model_id
 
 
 def test_thirteen_labels(toy_predictors):
@@ -78,16 +80,22 @@ def test_text_without_known_words_still_predicts(toy_predictors):
 @pytest.mark.parametrize("text", ["", "   \n\t", None, 42])
 def test_blank_or_non_string_input_is_rejected(toy_predictors, text):
     with pytest.raises(ValueError):
-        toy_predictors["baseline_bilstm"].predict(text)
+        toy_predictors["baseline_bilstm_head_256"].predict(text)
 
 
 def test_attention_model_ignores_padding(toy_predictors):
-    model = toy_predictors["attention_bilstm"].model
+    model = toy_predictors["attention_bilstm_head_512"].model
     device = next(model.parameters()).device
     short = torch.tensor([[1, 2, 3, 4, 5]], device=device)
     padded = torch.cat([short, torch.zeros(1, 20, dtype=torch.long, device=device)], dim=1)
     with torch.no_grad():
         assert torch.allclose(model(short), model(padded), atol=1e-5)
+
+
+def test_family_id_loads_the_best_variant(toy_model_dir):
+    pred = MedicalSpecialtyPredictor("attention_bilstm", model_dir=toy_model_dir)
+    assert pred.model_id == "attention_bilstm_head_512"
+    assert MODEL_REGISTRY[pred.model_id]["best_in_family"]
 
 
 def test_unknown_model_id_is_rejected(toy_model_dir):
@@ -97,26 +105,17 @@ def test_unknown_model_id_is_rejected(toy_model_dir):
 
 def test_missing_model_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
-        MedicalSpecialtyPredictor("baseline_bilstm", model_dir=str(tmp_path))
+        MedicalSpecialtyPredictor("baseline_bilstm_head_256", model_dir=str(tmp_path))
 
 
-def test_transformer_without_manifest_entry_raises(toy_model_dir):
-    # The toy manifest lists only the BiLSTMs, so the BERT folder name is unknown.
+def test_missing_transformer_folder_raises(toy_model_dir):
     with pytest.raises(FileNotFoundError):
-        MedicalSpecialtyPredictor("bio_clinicalbert", model_dir=toy_model_dir)
+        MedicalSpecialtyPredictor("bio_clinicalbert_head", model_dir=toy_model_dir)
 
 
-def test_manifest_path_overrides_default(tmp_path):
-    write_toy_bilstm(tmp_path / "renamed.pt", "baseline", "head_tail", 16)
-    (tmp_path / MANIFEST_FILE).write_text(
-        json.dumps({"Baseline BiLSTM": {"path": "renamed.pt", "kind": "bilstm"}})
-    )
-    pred = MedicalSpecialtyPredictor("baseline_bilstm", model_dir=str(tmp_path))
-    assert pred.path.endswith("renamed.pt")
-    assert (pred.truncation, pred.max_seq_len) == ("head_tail", 16)
-
-
-def test_bilstm_without_manifest_uses_default_path(tmp_path):
-    write_toy_bilstm(tmp_path / "attention_bilstm.pt", "attention", "head", 16)
-    pred = MedicalSpecialtyPredictor("attention_bilstm", model_dir=str(tmp_path))
-    assert (pred.truncation, pred.max_seq_len) == ("head", 16)
+def test_checkpoint_with_other_truncation_is_rejected(tmp_path):
+    # A head_tail-256 checkpoint saved under the head-256 file name must not load silently.
+    spec = MODEL_REGISTRY["baseline_bilstm_head_256"]
+    write_toy_bilstm(tmp_path / spec["path"], "baseline", "head_tail", 256)
+    with pytest.raises(ValueError, match="registry expects"):
+        MedicalSpecialtyPredictor("baseline_bilstm_head_256", model_dir=str(tmp_path))

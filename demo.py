@@ -2,8 +2,10 @@
 
 Run from the repo root:
 
-    python demo.py                              # all enabled models on the 10 sample notes
-    python demo.py --models bio_clinicalbert baseline_bilstm
+    python demo.py                              # best model of each family on the 10 sample notes
+    python demo.py --all                        # all 12 models
+    python demo.py --models bio_clinicalbert_head_tail attention_bilstm_head_256
+    python demo.py --models baseline_bilstm     # a family id means its best model
     python demo.py --no-headers                 # strip 'SUBJECTIVE:'-style headers first
     python demo.py --text "Patient has chest pain radiating to the left arm."
     python demo.py --file note.txt --models bio_clinicalbert
@@ -12,7 +14,14 @@ Run from the repo root:
 import argparse
 import sys
 
-from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor, ensure_nltk_resources
+from app.predictor import (
+    BEST_MODEL_IDS,
+    FAMILY_ALIASES,
+    MODEL_REGISTRY,
+    MedicalSpecialtyPredictor,
+    ensure_nltk_resources,
+    resolve_model_id,
+)
 from app.sample_notes import IN_SCOPE, OUT_OF_SCOPE_LABELS, SAMPLES, strip_headers
 
 
@@ -42,6 +51,8 @@ def run_single_text(text, loaded):
     for model_id, predictor in loaded.items():
         result = predictor.predict(text)
         label = MODEL_REGISTRY[model_id]["label"]
+        if MODEL_REGISTRY[model_id]["best_in_family"]:
+            label = f"★ {label}"
 
         print(f"{label}")
         for rank, top in enumerate(result["top_predictions"], start=1):
@@ -60,6 +71,8 @@ def run_samples(loaded, remove_headers):
 
     for model_id, predictor in loaded.items():
         label = MODEL_REGISTRY[model_id]["label"]
+        if MODEL_REGISTRY[model_id]["best_in_family"]:
+            label = f"★ {label}"
 
         print("=" * 78)
         print(label)
@@ -101,11 +114,10 @@ def run_samples(loaded, remove_headers):
 
 def main():
     """Parse the command line, load the models and run the demo."""
-    enabled = [mid for mid, spec in MODEL_REGISTRY.items() if spec["enabled"]]
-
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("--models", nargs="+", choices=list(MODEL_REGISTRY), default=enabled,
-                        help="model ids to run (default: all enabled)")
+    parser.add_argument("--models", nargs="+", choices=list(MODEL_REGISTRY) + list(FAMILY_ALIASES),
+                        help="model or family ids to run (default: the best model of each family)")
+    parser.add_argument("--all", action="store_true", help="run all enabled models")
     parser.add_argument("--text", help="classify this text instead of the sample notes")
     parser.add_argument("--file", help="classify the contents of this text file")
     parser.add_argument("--no-headers", action="store_true",
@@ -114,10 +126,17 @@ def main():
 
     ensure_nltk_resources()
 
-    loaded = load_models(args.models)
+    if args.all:
+        model_ids = [mid for mid, spec in MODEL_REGISTRY.items() if spec["enabled"]]
+    elif args.models:
+        model_ids = list(dict.fromkeys(resolve_model_id(name) for name in args.models))
+    else:
+        model_ids = BEST_MODEL_IDS
+
+    loaded = load_models(model_ids)
 
     if not loaded:
-        sys.exit("No models could be loaded. Check models/ and models/deployment_manifest.json.")
+        sys.exit("No models could be loaded. Check that the model files are in models/.")
 
     text = args.text
     if args.file:

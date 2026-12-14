@@ -1,14 +1,16 @@
-"""Model registry, input encoding and inference for the deployed specialty classifiers.
+"""Model registry, input encoding and inference for the specialty classifiers.
 
-The training notebook saves four models plus `deployment_manifest.json` into one folder,
-which this app reads from `models/` at the repo root:
+The app serves every non-ablation configuration the training notebook saves (12 models,
+4 families), read from `models/` at the repo root:
 
     models/
-    ├── deployment_manifest.json      # per model: path, truncation strategy, max length
-    ├── baseline_bilstm.pt            # torch.save() checkpoint
-    ├── attention_bilstm.pt           # torch.save() checkpoint
-    ├── bio_clinicalbert_<strategy>/  # save_pretrained() folder
-    └── bert-base-cased_<strategy>/   # save_pretrained() folder
+    ├── bilstm_baseline_<strategy>_<len>.pt    # 4 baseline BiLSTMs (torch.save)
+    ├── bilstm_attention_<strategy>_<len>.pt   # 4 attention BiLSTMs (torch.save)
+    ├── bio_clinicalbert_<strategy>/           # 2 Bio_ClinicalBERTs (save_pretrained)
+    └── bert-base-cased_<strategy>/            # 2 BERT-base-cased (save_pretrained)
+
+One configuration per family is marked `best_in_family`: the one the notebook selects by
+mean validation macro-F1 (it is also listed in the notebook's deployment_manifest.json).
 
 Encoding mirrors the notebook (`encode_for_bilstm`, `encode_for_bert`) exactly, so the
 app sees the same inputs the models were trained and evaluated on.
@@ -67,62 +69,126 @@ FALLBACK_CLASS_NAMES = [
 # --------------------------------------------------
 # MODEL REGISTRY
 #
-# One entry per deployed model. "family" is the model's key in
-# deployment_manifest.json, which supplies the saved path and the
-# truncation setting. "default_path" (relative to models/) is used
-# when the manifest has no entry for the model.
-#
-# Metrics: held-out test split, mean and sample std over 3 seeds
-# for the selected configuration (notebook Section 5). The served
-# checkpoint is the seed with the best validation macro-F1.
+# Model families. "manifest_key" is the family's key in the
+# notebook's deployment_manifest.json; "config_prefix" starts
+# the notebook's configuration keys (e.g. "Attention_head_512").
 # --------------------------------------------------
 
-MODEL_REGISTRY = {
+FAMILIES = {
     "bio_clinicalbert": {
         "label": "Bio_ClinicalBERT",
         "kind": "transformer",
-        "family": "Bio_ClinicalBERT",
-        "default_path": None,  # folder name depends on the selected strategy
-        "test_accuracy": 0.8773,
-        "test_accuracy_std": 0.0078,
-        "test_macro_f1": 0.8644,
-        "test_macro_f1_std": 0.0112,
-        "enabled": True,
+        "manifest_key": "Bio_ClinicalBERT",
+        "config_prefix": "Bio_ClinicalBERT",
     },
     "bert_base_cased": {
         "label": "BERT-base-cased",
         "kind": "transformer",
-        "family": "bert-base-cased",
-        "default_path": None,
-        "test_accuracy": 0.8457,
-        "test_accuracy_std": 0.0141,
-        "test_macro_f1": 0.8341,
-        "test_macro_f1_std": 0.0269,
-        "enabled": True,
+        "manifest_key": "bert-base-cased",
+        "config_prefix": "bert-base-cased",
     },
     "attention_bilstm": {
-        "label": "BiLSTM + Attention (Word2Vec skip-gram)",
+        "label": "Attention BiLSTM",
         "kind": "bilstm",
-        "family": "Attention BiLSTM",
-        "default_path": "attention_bilstm.pt",
-        "test_accuracy": 0.8187,
-        "test_accuracy_std": 0.0052,
-        "test_macro_f1": 0.7811,
-        "test_macro_f1_std": 0.0073,
-        "enabled": True,
+        "manifest_key": "Attention BiLSTM",
+        "config_prefix": "Attention",
     },
     "baseline_bilstm": {
-        "label": "BiLSTM baseline (Word2Vec skip-gram)",
+        "label": "Baseline BiLSTM",
         "kind": "bilstm",
-        "family": "Baseline BiLSTM",
-        "default_path": "baseline_bilstm.pt",
-        "test_accuracy": 0.7050,
-        "test_accuracy_std": 0.0321,
-        "test_macro_f1": 0.6369,
-        "test_macro_f1_std": 0.0402,
-        "enabled": True,
+        "manifest_key": "Baseline BiLSTM",
+        "config_prefix": "Baseline",
     },
 }
+
+# Final notebook run, mean and sample std over 3 seeds (42, 100, 2023):
+# (family, truncation, max_seq_len) ->
+#     (val macro-F1, std, test accuracy, std, test macro-F1, std)
+# The served checkpoint of each configuration is its best-validation seed.
+VARIANT_METRICS = {
+    ("bio_clinicalbert", "head", 512):      (0.8376, 0.0282, 0.8773, 0.0078, 0.8644, 0.0112),
+    ("bio_clinicalbert", "head_tail", 512): (0.8375, 0.0202, 0.8761, 0.0119, 0.8743, 0.0098),
+    ("bert_base_cased", "head", 512):       (0.7866, 0.0248, 0.8468, 0.0137, 0.8322, 0.0150),
+    ("bert_base_cased", "head_tail", 512):  (0.7931, 0.0163, 0.8457, 0.0141, 0.8341, 0.0269),
+    ("attention_bilstm", "head", 256):      (0.7447, 0.0137, 0.7905, 0.0376, 0.7576, 0.0475),
+    ("attention_bilstm", "head", 512):      (0.8055, 0.0184, 0.8187, 0.0052, 0.7811, 0.0073),
+    ("attention_bilstm", "head_tail", 256): (0.7469, 0.0357, 0.7410, 0.0332, 0.6846, 0.0419),
+    ("attention_bilstm", "head_tail", 512): (0.6723, 0.0611, 0.7556, 0.0152, 0.6747, 0.0390),
+    ("baseline_bilstm", "head", 256):       (0.6586, 0.0402, 0.6869, 0.0283, 0.6089, 0.0211),
+    ("baseline_bilstm", "head", 512):       (0.6281, 0.0334, 0.6757, 0.0179, 0.5855, 0.0526),
+    ("baseline_bilstm", "head_tail", 256):  (0.6605, 0.0653, 0.7050, 0.0321, 0.6369, 0.0402),
+    ("baseline_bilstm", "head_tail", 512):  (0.6466, 0.0302, 0.6543, 0.0152, 0.5750, 0.0331),
+}
+
+# Selected configuration per family: highest mean validation macro-F1
+# (notebook Section 5; Bio_ClinicalBERT head beats head_tail by 0.0002).
+BEST_IN_FAMILY = {
+    "bio_clinicalbert": ("head", 512),
+    "bert_base_cased": ("head_tail", 512),
+    "attention_bilstm": ("head", 512),
+    "baseline_bilstm": ("head_tail", 256),
+}
+
+
+def _build_registry():
+    """Expand FAMILIES x VARIANT_METRICS into one registry entry per servable model.
+
+    Model ids, notebook config keys and file names follow the notebook's naming:
+    transformers "<family>_<strategy>" (folder "<config>".lower()), BiLSTMs
+    "<family>_<strategy>_<len>" (file "bilstm_<config>.pt".lower()).
+    """
+    registry = {}
+    for (family, truncation, max_len), metrics in VARIANT_METRICS.items():
+        fam = FAMILIES[family]
+        if fam["kind"] == "transformer":
+            model_id = f"{family}_{truncation}"
+            config = f"{fam['config_prefix']}_{truncation}"
+            path = config.lower()
+        else:
+            model_id = f"{family}_{truncation}_{max_len}"
+            config = f"{fam['config_prefix']}_{truncation}_{max_len}"
+            path = f"bilstm_{config.lower()}.pt"
+
+        val_f1, val_f1_std, acc, acc_std, f1, f1_std = metrics
+        registry[model_id] = {
+            "label": f"{fam['label']} · {truncation} {max_len}",
+            "kind": fam["kind"],
+            "family": family,
+            "config": config,
+            "path": path,
+            "truncation": truncation,
+            "max_seq_len": max_len,
+            "best_in_family": BEST_IN_FAMILY[family] == (truncation, max_len),
+            "val_macro_f1": val_f1,
+            "val_macro_f1_std": val_f1_std,
+            "test_accuracy": acc,
+            "test_accuracy_std": acc_std,
+            "test_macro_f1": f1,
+            "test_macro_f1_std": f1_std,
+            "enabled": True,
+        }
+    return registry
+
+
+MODEL_REGISTRY = _build_registry()
+
+# A bare family id (e.g. "bio_clinicalbert") means that family's best configuration.
+FAMILY_ALIASES = {
+    spec["family"]: model_id
+    for model_id, spec in MODEL_REGISTRY.items()
+    if spec["best_in_family"]
+}
+
+# Best model per family, in FAMILIES order (strongest family first).
+BEST_MODEL_IDS = [FAMILY_ALIASES[family] for family in FAMILIES]
+
+
+def resolve_model_id(name):
+    """Map a model id or bare family id (case-insensitive) to a registry id, or None."""
+    name = str(name).lower()
+    if name in MODEL_REGISTRY:
+        return name
+    return FAMILY_ALIASES.get(name)
 
 
 def ensure_nltk_resources():
@@ -135,7 +201,8 @@ def ensure_nltk_resources():
 
 
 def load_manifest(model_dir=None):
-    """Read `deployment_manifest.json` from `model_dir`.
+    """Read the notebook's `deployment_manifest.json` from `model_dir` (used by the tests
+    to check `BEST_IN_FAMILY` against the notebook's selection).
 
     Returns:
         dict keyed by model family ("Baseline BiLSTM", "Bio_ClinicalBERT", ...), or an
@@ -320,40 +387,35 @@ class MedicalSpecialtyPredictor:
     """Loads one registered model and classifies transcriptions with it.
 
     Args:
-        model_id: key of `MODEL_REGISTRY`.
-        model_dir: folder holding the saved models and manifest (default: `MODEL_DIR`).
+        model_id: key of `MODEL_REGISTRY` (or a bare family id, meaning its best model).
+        model_dir: folder holding the saved models (default: `MODEL_DIR`).
 
     Raises:
-        ValueError: unknown model id, kind or truncation strategy.
+        ValueError: unknown model id, or a checkpoint that does not match its registry entry.
         FileNotFoundError: the model's files are missing.
     """
 
     def __init__(self, model_id, model_dir=None):
-        if model_id not in MODEL_REGISTRY:
+        resolved = resolve_model_id(model_id)
+        if resolved is None:
             raise ValueError(f"Unknown model: {model_id}")
 
-        spec = MODEL_REGISTRY[model_id]
-        model_dir = model_dir or MODEL_DIR
-        deployed = load_manifest(model_dir).get(spec["family"], {})
+        spec = MODEL_REGISTRY[resolved]
 
-        relative_path = deployed.get("path") or spec["default_path"]
-        if relative_path is None:
-            raise FileNotFoundError(
-                f"{model_id}: no '{spec['family']}' entry in "
-                f"{os.path.join(model_dir, MANIFEST_FILE)}"
-            )
-
-        self.model_id = model_id
+        self.model_id = resolved
         self.kind = spec["kind"]
-        self.path = os.path.join(model_dir, relative_path)
-        self.truncation = deployed.get("truncation")
-        self.max_seq_len = deployed.get("max_seq_len")
+        self.family = spec["family"]
+        self.path = os.path.join(model_dir or MODEL_DIR, spec["path"])
+        self.truncation = spec["truncation"]
+        self.max_seq_len = spec["max_seq_len"]
 
         self.model = None
         self.tokenizer = None
         self.vocab = None
         self.labels = None
         self.pad_idx = 0
+
+        _check_strategy(self.truncation)
 
         if not os.path.exists(self.path):
             raise FileNotFoundError(f"Model file not found: {self.path}")
@@ -365,20 +427,15 @@ class MedicalSpecialtyPredictor:
         else:
             raise ValueError(f"Unknown model kind: {self.kind}")
 
-        _check_strategy(self.truncation)
-
     # ----------------------------------------------
     # LOADERS
     # ----------------------------------------------
 
     def _load_transformer(self):
-        """Load a save_pretrained() folder; truncation comes from the manifest (default: head)."""
+        """Load a save_pretrained() folder and its tokenizer."""
         self.tokenizer = AutoTokenizer.from_pretrained(self.path)
         self.model = AutoModelForSequenceClassification.from_pretrained(self.path).to(DEVICE)
         self.model.eval()
-
-        self.truncation = self.truncation or "head"
-        self.max_seq_len = BERT_MAX_LEN
 
         id2label = self.model.config.id2label
         names = [id2label[i] for i in range(len(id2label))]
@@ -396,7 +453,11 @@ class MedicalSpecialtyPredictor:
         self.labels = list(names)
 
     def _load_bilstm(self):
-        """Rebuild a BiLSTM from its checkpoint; truncation and vocabulary come from the checkpoint."""
+        """Rebuild a BiLSTM from its checkpoint (architecture, vocabulary, weights).
+
+        The checkpoint records the truncation it was trained with; it must match the
+        registry entry, so a misnamed file is caught instead of silently mis-encoded.
+        """
         # Plain dicts/lists/tensors only, so weights_only=True is safe.
         ckpt = torch.load(self.path, map_location="cpu", weights_only=True)
 
@@ -407,8 +468,12 @@ class MedicalSpecialtyPredictor:
         self.vocab = ckpt["vocab"]
         self.labels = list(ckpt["label_names"])
         self.pad_idx = ckpt.get("pad_idx", 0)
-        self.truncation = ckpt["truncation"]
-        self.max_seq_len = ckpt["max_seq_len"]
+        if (ckpt["truncation"], ckpt["max_seq_len"]) != (self.truncation, self.max_seq_len):
+            raise ValueError(
+                f"{self.model_id}: checkpoint was trained with "
+                f"{ckpt['truncation']}-{ckpt['max_seq_len']}, registry expects "
+                f"{self.truncation}-{self.max_seq_len}"
+            )
 
         model = BILSTM_ARCHITECTURES[architecture](
             ckpt["vocab_size"],

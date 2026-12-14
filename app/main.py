@@ -12,7 +12,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor, ensure_nltk_resources
+from app.predictor import (
+    FAMILIES,
+    MODEL_REGISTRY,
+    MedicalSpecialtyPredictor,
+    ensure_nltk_resources,
+    resolve_model_id,
+)
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -83,7 +89,10 @@ class PredictionRequest(BaseModel):
 
     model: str = Field(
         default="bio_clinicalbert",
-        description="Model id (see GET /models)",
+        description=(
+            "Model id (see GET /models), or a family id such as "
+            "'bio_clinicalbert' for that family's best model"
+        ),
     )
 
 
@@ -108,19 +117,23 @@ def health_check():
 
 @app.get("/models")
 def list_models():
-    """Loaded models with display names and held-out test metrics (mean and std over seeds)."""
+    """Loaded models, grouped by family, with their truncation settings and metrics.
+
+    Each entry has the model's id, display label, family, `best_in_family` (the
+    configuration selected by validation macro-F1), and validation / test metrics
+    (mean and std over 3 seeds).
+    """
+    fields = (
+        "label", "kind", "family", "config", "truncation", "max_seq_len", "best_in_family",
+        "val_macro_f1", "val_macro_f1_std", "test_accuracy", "test_accuracy_std",
+        "test_macro_f1", "test_macro_f1_std",
+    )
     return {
         "models": [
             {
                 "id": model_id,
-                "label": MODEL_REGISTRY[model_id]["label"],
-                "kind": MODEL_REGISTRY[model_id]["kind"],
-                "test_accuracy": MODEL_REGISTRY[model_id]["test_accuracy"],
-                "test_accuracy_std": MODEL_REGISTRY[model_id]["test_accuracy_std"],
-                "test_macro_f1": MODEL_REGISTRY[model_id]["test_macro_f1"],
-                "test_macro_f1_std": MODEL_REGISTRY[model_id]["test_macro_f1_std"],
-                "truncation": predictors[model_id].truncation,
-                "max_seq_len": predictors[model_id].max_seq_len,
+                **{field: MODEL_REGISTRY[model_id][field] for field in fields},
+                "family_label": FAMILIES[MODEL_REGISTRY[model_id]["family"]]["label"],
             }
             for model_id in MODEL_REGISTRY
             if model_id in predictors
@@ -132,12 +145,15 @@ def list_models():
 def predict(request: PredictionRequest):
     """Classify one transcription with the requested model.
 
+    `model` is a model id from /models, or a bare family id (e.g. "attention_bilstm")
+    meaning that family's best configuration; the response names the model used.
+
     Returns the model id, the predicted specialty, its confidence and the top 3
     predictions. Responds 400 for an unknown or unloaded model or a blank
     transcription, 422 for an empty or missing transcription field, and 500 if
     inference fails.
     """
-    model_name = request.model.lower()
+    model_name = resolve_model_id(request.model)
 
     if model_name not in predictors:
         raise HTTPException(

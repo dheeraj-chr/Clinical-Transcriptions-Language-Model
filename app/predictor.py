@@ -72,8 +72,9 @@ FALLBACK_CLASS_NAMES = [
 # truncation setting. "default_path" (relative to models/) is used
 # when the manifest has no entry for the model.
 #
-# TODO: fill in the test metrics (mean ± std over the 3 seeds)
-# from the final notebook run. None shows as "n/a" in the app.
+# Metrics: held-out test split, mean and sample std over 3 seeds
+# for the selected configuration (notebook Section 5). The served
+# checkpoint is the seed with the best validation macro-F1.
 # --------------------------------------------------
 
 MODEL_REGISTRY = {
@@ -82,10 +83,10 @@ MODEL_REGISTRY = {
         "kind": "transformer",
         "family": "Bio_ClinicalBERT",
         "default_path": None,  # folder name depends on the selected strategy
-        "test_accuracy": None,
-        "test_accuracy_std": None,
-        "test_macro_f1": None,
-        "test_macro_f1_std": None,
+        "test_accuracy": 0.8773,
+        "test_accuracy_std": 0.0078,
+        "test_macro_f1": 0.8644,
+        "test_macro_f1_std": 0.0112,
         "enabled": True,
     },
     "bert_base_cased": {
@@ -93,10 +94,10 @@ MODEL_REGISTRY = {
         "kind": "transformer",
         "family": "bert-base-cased",
         "default_path": None,
-        "test_accuracy": None,
-        "test_accuracy_std": None,
-        "test_macro_f1": None,
-        "test_macro_f1_std": None,
+        "test_accuracy": 0.8457,
+        "test_accuracy_std": 0.0141,
+        "test_macro_f1": 0.8341,
+        "test_macro_f1_std": 0.0269,
         "enabled": True,
     },
     "attention_bilstm": {
@@ -104,10 +105,10 @@ MODEL_REGISTRY = {
         "kind": "bilstm",
         "family": "Attention BiLSTM",
         "default_path": "attention_bilstm.pt",
-        "test_accuracy": None,
-        "test_accuracy_std": None,
-        "test_macro_f1": None,
-        "test_macro_f1_std": None,
+        "test_accuracy": 0.8187,
+        "test_accuracy_std": 0.0052,
+        "test_macro_f1": 0.7811,
+        "test_macro_f1_std": 0.0073,
         "enabled": True,
     },
     "baseline_bilstm": {
@@ -115,10 +116,10 @@ MODEL_REGISTRY = {
         "kind": "bilstm",
         "family": "Baseline BiLSTM",
         "default_path": "baseline_bilstm.pt",
-        "test_accuracy": None,
-        "test_accuracy_std": None,
-        "test_macro_f1": None,
-        "test_macro_f1_std": None,
+        "test_accuracy": 0.7050,
+        "test_accuracy_std": 0.0321,
+        "test_macro_f1": 0.6369,
+        "test_macro_f1_std": 0.0402,
         "enabled": True,
     },
 }

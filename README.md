@@ -8,16 +8,32 @@ Classifies clinical transcriptions (MTSamples) into one of 13 medical specialtie
 
 Held-out, stratified test split (296 notes). Every configuration is trained with 3 seeds (42, 100, 2023) and reported as mean ± std; the configuration of each model family is chosen by mean validation macro-F1.
 
-<!-- TODO: fill in from the final notebook run (Section 5, df_final_comparison). -->
+| Model | Selected configuration | Test accuracy | Test macro-F1 | Parameters | Size |
+|---|---|---|---|---|---|
+| Bio_ClinicalBERT | `head`, 512 | **0.877 ± 0.008** | **0.864 ± 0.011** | 108M | 434 MB |
+| BERT-base-cased | `head_tail`, 512 | 0.846 ± 0.014 | 0.834 ± 0.027 | 108M | 434 MB |
+| BiLSTM + Attention (skip-gram) | `head`, 512 | 0.819 ± 0.005 | 0.781 ± 0.007 | 2.35M | 9.7 MB |
+| BiLSTM baseline (skip-gram) | `head_tail`, 256 | 0.705 ± 0.032 | 0.637 ± 0.040 | 2.35M | 9.7 MB |
 
-| Model | Selected configuration | Test accuracy | Test macro-F1 |
-|---|---|---|---|
-| Bio_ClinicalBERT | TBD | TBD | TBD |
-| BERT-base-cased | TBD | TBD | TBD |
-| BiLSTM + Attention (skip-gram) | TBD | TBD | TBD |
-| BiLSTM baseline (skip-gram) | TBD | TBD | TBD |
+The app serves, for each family, the checkpoint of the seed with the best validation macro-F1. Those single checkpoints score 0.882 / 0.877 (Bio_ClinicalBERT), 0.862 / 0.862 (BERT-base-cased), 0.824 / 0.774 (attention BiLSTM) and 0.736 / 0.663 (baseline) test accuracy / macro-F1. The notebook reloads them and reproduces these numbers (Section 8), and so does the app's own inference code.
 
-The app serves, for each family, the checkpoint of the seed with the best validation macro-F1 (notebook Sections 6 and 8 reload these checkpoints and replicate their test metrics). The embedding ablation (Word2Vec vs random, frozen vs trainable) is reported in the notebook only; those models are not served.
+Takeaways:
+
+- Domain-specific pretraining helps: Bio_ClinicalBERT beats BERT-base-cased by about 3 macro-F1 points, with lower variance.
+- The attention BiLSTM gets within about 8 macro-F1 points of Bio_ClinicalBERT with 46× fewer parameters.
+- Truncation strategy matters for the attention BiLSTM (`head` 512 is clearly best) but not measurably for the transformers or the baseline. For those, `head` and `head_tail` are within the seed-to-seed spread (e.g. Bio_ClinicalBERT validation macro-F1 0.8376 vs 0.8375).
+- The most common errors involve General Medicine, a catch-all class that overlaps with the others.
+
+**Embedding ablation** (attention BiLSTM, `head` 512, 3 seeds):
+
+| Embeddings | Test accuracy | Test macro-F1 |
+|---|---|---|
+| Word2Vec skip-gram, frozen (deployed) | 0.819 ± 0.005 | 0.781 ± 0.007 |
+| Word2Vec skip-gram, trainable | 0.753 ± 0.015 | 0.691 ± 0.046 |
+| Random, trainable | 0.555 ± 0.066 | 0.434 ± 0.076 |
+| Random, frozen | 0.247 ± 0.009 | 0.080 ± 0.009 |
+
+The skip-gram embeddings are worth about 35 macro-F1 points over random ones. Freezing them beats fine-tuning on this small training set (1062 notes). Ablation models are reported in the notebook only and are not served.
 
 ## Data and preprocessing
 
@@ -93,18 +109,18 @@ The trained models are not in git (the two transformers are about 434 MB each).
 <!-- TODO: add the download link (Google Drive or Hugging Face Hub). -->
 
 1. Download the models folder: **link TBD**.
-2. Put its contents in `models/` at the repo root (or symlink `models` to it):
+2. Put these files in `models/` at the repo root (or symlink `models` to the downloaded folder):
 
 ```
 models/
 ├── deployment_manifest.json        # which files to load and how to truncate
 ├── baseline_bilstm.pt
 ├── attention_bilstm.pt
-├── bio_clinicalbert_<strategy>/    # e.g. bio_clinicalbert_head_tail/
-└── bert-base-cased_<strategy>/
+├── bio_clinicalbert_head/
+└── bert-base-cased_head_tail/
 ```
 
-The notebook writes all of these to its `MODEL_DIR` on Google Drive (Section 6 saves the models, Section 7 the manifest). The transformer folder names depend on the selected truncation strategy; the app finds them through the manifest.
+The notebook writes these to its `MODEL_DIR` on Google Drive (Section 6 saves the models, Section 7 the manifest). It also saves the other truncation variants and one checkpoint per BiLSTM configuration; the app needs only the five items above. The transformer folder names follow the selected truncation strategy, and the app finds them through the manifest.
 
 A missing model is skipped at startup (the API logs the error and keeps running), and `/health` lists the models that failed to load.
 
@@ -141,23 +157,25 @@ Model ids: `bio_clinicalbert` (default), `bert_base_cased`, `attention_bilstm`, 
 ```bash
 curl -X POST http://127.0.0.1:8000/predict \
   -H "Content-Type: application/json" \
-  -d '{"transcription": "Chest pain radiating to the left arm with shortness of breath.", "model": "bio_clinicalbert"}'
+  -d '{"transcription": "Chest pain radiating to the left arm with shortness of breath. ECG shows ST elevation in V2-V4 and troponin is elevated.", "model": "bio_clinicalbert"}'
 ```
 
-Response (values are illustrative):
+Response:
 
 ```json
 {
   "model": "bio_clinicalbert",
   "predicted_specialty": "Cardiovascular / Pulmonary",
-  "confidence": 0.97,
+  "confidence": 0.8398,
   "top_predictions": [
-    {"specialty": "Cardiovascular / Pulmonary", "confidence": 0.97},
-    {"specialty": "General Medicine", "confidence": 0.01},
-    {"specialty": "Pain Management", "confidence": 0.01}
+    {"specialty": "Cardiovascular / Pulmonary", "confidence": 0.8398},
+    {"specialty": "Pain Management", "confidence": 0.0423},
+    {"specialty": "Psychiatry / Psychology", "confidence": 0.0241}
   ]
 }
 ```
+
+Very short notes are harder: the models were trained on full transcriptions (median about 470 tokens), so a one-line note can land in General Medicine.
 
 Errors: `400` for an unknown or unloaded model or a blank transcription, `422` for a missing or empty `transcription` field, `500` if inference fails.
 

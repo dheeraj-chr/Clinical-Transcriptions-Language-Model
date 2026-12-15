@@ -1,9 +1,11 @@
-"""Command-line demo: run the saved models on clinical notes (same idea as Section 7).
+"""Command-line demo: run the saved models on clinical notes (same idea as notebook Section 7).
 
-Run from the backend/ folder:
+Run from the repo root:
 
-    python demo.py                              # all enabled models on the 10 sample notes
-    python demo.py --models bio_clinicalbert bilstm_baseline
+    python demo.py                              # best model of each family on the 10 sample notes
+    python demo.py --all                        # all 12 models
+    python demo.py --models bio_clinicalbert_head_tail attention_bilstm_head_256
+    python demo.py --models baseline_bilstm     # a family id means its best model
     python demo.py --no-headers                 # strip 'SUBJECTIVE:'-style headers first
     python demo.py --text "Patient has chest pain radiating to the left arm."
     python demo.py --file note.txt --models bio_clinicalbert
@@ -12,21 +14,23 @@ Run from the backend/ folder:
 import argparse
 import sys
 
-import nltk
-
-from app.predictor import MODEL_REGISTRY, MedicalSpecialtyPredictor
+from app.predictor import (
+    BEST_MODEL_IDS,
+    FAMILY_ALIASES,
+    MODEL_REGISTRY,
+    MedicalSpecialtyPredictor,
+    ensure_nltk_resources,
+    resolve_model_id,
+)
 from app.sample_notes import IN_SCOPE, OUT_OF_SCOPE_LABELS, SAMPLES, strip_headers
 
 
-def ensure_nltk_resources():
-    for resource in ["punkt", "punkt_tab"]:
-        try:
-            nltk.data.find(f"tokenizers/{resource}")
-        except LookupError:
-            nltk.download(resource, quiet=True)
-
-
 def load_models(model_ids):
+    """Load each requested model, skipping (and reporting) any that fail.
+
+    Returns:
+        dict of model id -> MedicalSpecialtyPredictor for the models that loaded.
+    """
     loaded = {}
 
     for model_id in model_ids:
@@ -41,11 +45,14 @@ def load_models(model_ids):
 
 
 def run_single_text(text, loaded):
+    """Print every loaded model's top 3 predictions for one text."""
     print(f"Text: {text[:120]}{'...' if len(text) > 120 else ''}\n")
 
     for model_id, predictor in loaded.items():
         result = predictor.predict(text)
         label = MODEL_REGISTRY[model_id]["label"]
+        if MODEL_REGISTRY[model_id]["best_in_family"]:
+            label = f"★ {label}"
 
         print(f"{label}")
         for rank, top in enumerate(result["top_predictions"], start=1):
@@ -54,10 +61,18 @@ def run_single_text(text, loaded):
 
 
 def run_samples(loaded, remove_headers):
+    """Classify the synthetic sample notes with every loaded model and print per-model accuracy.
+
+    Args:
+        loaded: dict of model id -> MedicalSpecialtyPredictor.
+        remove_headers: strip ALL-CAPS section headers before predicting.
+    """
     summary = []
 
     for model_id, predictor in loaded.items():
         label = MODEL_REGISTRY[model_id]["label"]
+        if MODEL_REGISTRY[model_id]["best_in_family"]:
+            label = f"★ {label}"
 
         print("=" * 78)
         print(label)
@@ -98,11 +113,11 @@ def run_samples(loaded, remove_headers):
 
 
 def main():
-    enabled = [mid for mid, spec in MODEL_REGISTRY.items() if spec["enabled"]]
-
+    """Parse the command line, load the models and run the demo."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("--models", nargs="+", choices=list(MODEL_REGISTRY), default=enabled,
-                        help="model ids to run (default: all enabled)")
+    parser.add_argument("--models", nargs="+", choices=list(MODEL_REGISTRY) + list(FAMILY_ALIASES),
+                        help="model or family ids to run (default: the best model of each family)")
+    parser.add_argument("--all", action="store_true", help="run all enabled models")
     parser.add_argument("--text", help="classify this text instead of the sample notes")
     parser.add_argument("--file", help="classify the contents of this text file")
     parser.add_argument("--no-headers", action="store_true",
@@ -111,10 +126,17 @@ def main():
 
     ensure_nltk_resources()
 
-    loaded = load_models(args.models)
+    if args.all:
+        model_ids = [mid for mid, spec in MODEL_REGISTRY.items() if spec["enabled"]]
+    elif args.models:
+        model_ids = list(dict.fromkeys(resolve_model_id(name) for name in args.models))
+    else:
+        model_ids = BEST_MODEL_IDS
+
+    loaded = load_models(model_ids)
 
     if not loaded:
-        sys.exit("No models could be loaded. Check backend/models/.")
+        sys.exit("No models could be loaded. Check that the model files are in models/.")
 
     text = args.text
     if args.file:

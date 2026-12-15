@@ -1,3 +1,10 @@
+"""Streamlit frontend for the clinical specialty classifier.
+
+Talks to the FastAPI backend (start it first with `uvicorn app.main:app`), then run:
+
+    streamlit run frontend/streamlit_app.py
+"""
+
 import time
 from datetime import datetime
 
@@ -25,7 +32,11 @@ API_URL = "http://127.0.0.1:8000"
 # ============================================================
 
 def check_api_health():
-    """Check whether the FastAPI backend is running."""
+    """Check whether the FastAPI backend is running.
+
+    Returns:
+        (True, /health JSON) if the backend answered, otherwise (False, error message).
+    """
     try:
         response = requests.get(f"{API_URL}/health", timeout=5)
         response.raise_for_status()
@@ -45,7 +56,14 @@ def fetch_models():
 
 
 def predict_transcription(transcription, model_id):
-    """Send one transcription to the FastAPI prediction endpoint."""
+    """Send one transcription to the FastAPI prediction endpoint.
+
+    Returns:
+        the /predict JSON response.
+
+    Raises:
+        requests.RequestException: the request failed or returned an error status.
+    """
 
     response = requests.post(
         f"{API_URL}/predict",
@@ -58,7 +76,15 @@ def predict_transcription(transcription, model_id):
 
 
 def run_prediction(transcription, selected_models):
-    """Run one transcription through one or more models."""
+    """Run one transcription through one or more models.
+
+    Args:
+        transcription: text to classify.
+        selected_models: display labels of the models to use.
+
+    Returns:
+        one dict per model with the prediction, top predictions and latency.
+    """
 
     results = []
 
@@ -106,10 +132,29 @@ api_ok, api_status = check_api_health()
 
 MODELS = fetch_models() if api_ok else []
 
-# display label -> model id, and display label -> metadata (best model first)
-MODEL_NAMES = {m["label"]: m["id"] for m in MODELS}
-MODEL_INFO = {m["label"]: m for m in MODELS}
+BEST_MARK = "★"
+
+
+def display_label(model):
+    """Label shown in the UI; the best configuration of each family gets a ★ prefix."""
+    return f"{BEST_MARK} {model['label']}" if model.get("best_in_family") else model["label"]
+
+
+# display label -> model id, and display label -> metadata (API order: by family)
+MODEL_NAMES = {display_label(m): m["id"] for m in MODELS}
+MODEL_INFO = {display_label(m): m for m in MODELS}
 MODEL_OPTIONS = list(MODEL_NAMES.keys())
+
+# The best model of each family (strongest family first)
+BEST_OPTIONS = [label for label, m in MODEL_INFO.items() if m.get("best_in_family")]
+DEFAULT_OPTION = BEST_OPTIONS[0] if BEST_OPTIONS else (MODEL_OPTIONS[0] if MODEL_OPTIONS else None)
+
+
+def format_metric(mean, std=None):
+    """Format a test metric as "0.857 ± 0.012" ("n/a" if the metric is not recorded)."""
+    if mean is None:
+        return "n/a"
+    return f"{mean:.3f}" if std is None else f"{mean:.3f} ± {std:.3f}"
 
 
 def require_models():
@@ -117,7 +162,7 @@ def require_models():
     if not MODEL_OPTIONS:
         st.error(
             "No models are available. Start the FastAPI backend and make "
-            "sure the model files are in `backend/models/`."
+            "sure the model files are in `models/` at the repo root."
         )
         st.stop()
 
@@ -163,9 +208,22 @@ st.sidebar.divider()
 
 st.sidebar.markdown("### Available models")
 
-for label in MODEL_OPTIONS:
-    f1 = MODEL_INFO[label]["test_macro_f1"]
-    st.sidebar.write(f"• {label} (F1 {f1:.2f})")
+families = {}
+for m in MODELS:
+    families.setdefault(m.get("family_label", m["label"]), []).append(m)
+
+for family_label, variants in families.items():
+    lines = []
+    for m in variants:
+        variant = f'{m.get("truncation")} {m.get("max_seq_len")}'
+        line = f'{variant} · test F1 {format_metric(m.get("test_macro_f1"))}'
+        lines.append(f"- **{BEST_MARK} {line}**" if m.get("best_in_family") else f"- {line}")
+    st.sidebar.markdown(f"**{family_label}**\n" + "\n".join(lines))
+
+st.sidebar.caption(
+    f"{BEST_MARK} = best configuration of its family, selected by mean "
+    "validation macro-F1."
+)
 
 st.sidebar.divider()
 
@@ -247,6 +305,7 @@ def add_to_history(transcription, results):
 
 
 def make_history_dataframe():
+    """Session prediction history as a DataFrame (empty if nothing was predicted)."""
     return pd.DataFrame(st.session_state.history)
 
 
@@ -290,14 +349,15 @@ if page == "Single Prediction":
         selected_model = st.selectbox(
             "Select classification model",
             MODEL_OPTIONS,
+            index=MODEL_OPTIONS.index(DEFAULT_OPTION),
+            help=f"{BEST_MARK} marks the best configuration of each model family.",
         )
 
     with col2:
-        st.write("")
-        st.write("")
-        compare_instead = st.checkbox(
-            "Run all models instead",
-            value=False,
+        run_scope = st.radio(
+            "Models to run",
+            ["Selected model", "Best of each family", "All models"],
+            horizontal=True,
         )
 
     run_button = st.button(
@@ -318,9 +378,11 @@ if page == "Single Prediction":
             )
 
         else:
-            selected_models = (
-                MODEL_OPTIONS if compare_instead else [selected_model]
-            )
+            selected_models = {
+                "Selected model": [selected_model],
+                "Best of each family": BEST_OPTIONS,
+                "All models": MODEL_OPTIONS,
+            }[run_scope]
 
             try:
                 with st.spinner("Running model inference..."):
@@ -367,7 +429,8 @@ elif page == "Model Comparison":
     compare_models = st.multiselect(
         "Models to compare",
         MODEL_OPTIONS,
-        default=MODEL_OPTIONS,
+        default=BEST_OPTIONS,
+        help=f"Defaults to the best ({BEST_MARK}) configuration of each family.",
     )
 
     if st.button(
@@ -458,7 +521,7 @@ elif page == "Batch Inference":
     batch_models = st.multiselect(
         "Models to run",
         MODEL_OPTIONS,
-        default=MODEL_OPTIONS[:1],  # best model by default
+        default=[DEFAULT_OPTION],  # best model by default
     )
 
     if uploaded_file is not None:
@@ -603,19 +666,30 @@ elif page == "Model Performance":
 
     st.write(
         "Results on the held-out, stratified test split from the "
-        "training notebook (checkpoints reloaded and re-evaluated)."
+        "training notebook: mean ± std over 3 training seeds. "
+        f"{BEST_MARK} marks the configuration of each family with the highest "
+        "mean validation macro-F1, the selection rule used in the notebook."
     )
 
     require_models()
 
     perf_df = pd.DataFrame([
         {
-            "Model": m["label"],
-            "Type": (
-                "Transformer" if m["kind"] == "transformer" else "BiLSTM"
+            "Model": display_label(m),
+            "Family": m.get("family_label", ""),
+            "Best in family": BEST_MARK if m.get("best_in_family") else "",
+            "Truncation": f'{m.get("truncation")} {m.get("max_seq_len")}',
+            "Val macro-F1 (mean ± std)": format_metric(
+                m.get("val_macro_f1"), m.get("val_macro_f1_std")
             ),
             "Test accuracy": m["test_accuracy"],
             "Test macro-F1": m["test_macro_f1"],
+            "Accuracy (mean ± std)": format_metric(
+                m["test_accuracy"], m.get("test_accuracy_std")
+            ),
+            "Macro-F1 (mean ± std)": format_metric(
+                m["test_macro_f1"], m.get("test_macro_f1_std")
+            ),
         }
         for m in MODELS
     ])
@@ -634,14 +708,24 @@ elif page == "Model Performance":
         },
     )
 
-    st.bar_chart(
-        perf_df.set_index("Model")[["Test accuracy", "Test macro-F1"]],
-        horizontal=True,
+    chart_df = (
+        perf_df.set_index("Model")[["Test accuracy", "Test macro-F1"]]
+        .astype(float)
+        .dropna()
     )
+
+    # Metrics are filled in from the final training run; skip the chart until then.
+    if chart_df.empty:
+        st.info("Test metrics have not been recorded for the loaded models yet.")
+    else:
+        st.bar_chart(chart_df, horizontal=True)
 
     st.caption(
         "Macro-F1 weights every specialty equally, so it is lower than "
-        "accuracy when small classes are harder to predict."
+        "accuracy when small classes are harder to predict. The best "
+        "configuration is chosen on validation data, so a non-starred variant "
+        "can score slightly higher on the test split (e.g. Bio_ClinicalBERT "
+        "head_tail); such gaps are within the seed-to-seed spread."
     )
 
 

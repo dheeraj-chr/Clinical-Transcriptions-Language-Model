@@ -19,7 +19,7 @@ import streamlit as st
 
 st.set_page_config(
     page_title="Clinical Specialty Classifier",
-    page_icon="🩺",
+    page_icon="",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -171,7 +171,7 @@ def require_models():
 # SIDEBAR
 # ============================================================
 
-st.sidebar.title("🩺 Clinical NLP")
+st.sidebar.title(" Clinical NLP")
 
 st.sidebar.caption(
     "Medical specialty classification from clinical transcriptions"
